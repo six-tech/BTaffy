@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  test:
+    name: Blood check, lint & 7,360+ tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Clang 16+ (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$tmp/install.sh"
+          sh "$tmp/install.sh" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH & print version
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check & Lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Verify dev-mode unit, hand-written & XML parser suites
+        run: |
+          blood test --all-reaching \
+            tests/style_tests.blood \
+            tests/style_parse_tests.blood \
+            tests/tree_tests.blood \
+            tests/grid_unit_tests.blood \
+            tests/grid_lanes_unit_tests.blood \
+            tests/hw_core_tests.blood \
+            tests/hw_cache_oof_measure_tests.blood \
+            tests/hw_engines_tests.blood \
+            tests/xml_parser_tests.blood
+
+      - name: Verify full release test suite (all 343 targets / 7,360 XML fixtures)
+        run: |
+          blood test --release --all-reaching
