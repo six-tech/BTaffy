@@ -1,8 +1,9 @@
 # BTaffy by Six
 
 [![CI](https://github.com/six-tech/Six.BTaffy/actions/workflows/ci.yml/badge.svg)](https://github.com/six-tech/Six.BTaffy/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-six--tech.github.io%2FBTaffy-141414)](https://six-tech.github.io/BTaffy/)
 
-A complete, 100% pure-Blood port of [Taffy v0.17.0](https://github.com/DioxusLabs/taffy/tree/v0.17.0) — CSS layout algorithms implemented with zero `unsafe`, zero host capabilities (`caps: []`), and full parity across Taffy's entire test suite.
+A complete, 100% pure-Blood port of [Taffy v0.17.0](https://github.com/DioxusLabs/taffy/tree/v0.17.0) — CSS layout algorithms implemented with zero `unsafe`, zero host capabilities (`caps: []`), and full parity across Taffy's entire test suite. Read the [documentation](https://six-tech.github.io/BTaffy/) for guides, layout engine notes, and architecture details.
 
 ## Supported CSS Layout Engines & Features
 
