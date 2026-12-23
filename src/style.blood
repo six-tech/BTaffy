@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// A typed representation of the CSS style information for a single layout node (Taffy v0.17.0).
 @derive(Eq)

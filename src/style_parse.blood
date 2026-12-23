@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// Error returned when parsing a CSS style value fails.
 @derive(Eq)

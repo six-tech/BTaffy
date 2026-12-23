@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// Sets the layout algorithm used for the children of a node.
 @derive(Copy, Eq)

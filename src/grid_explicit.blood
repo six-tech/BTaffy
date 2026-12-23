@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ---------------------------------------------------------------------------
 // Explicit grid sizing & track initialization (port of grid/explicit_grid.rs)

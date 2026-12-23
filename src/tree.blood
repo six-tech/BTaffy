@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// Per-node layout data stored inside a `TaffyTree` slot.
 priv struct NodeData {

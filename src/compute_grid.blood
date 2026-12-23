@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ---------------------------------------------------------------------------
 // CSS Grid Layout Algorithm (exact port of grid/mod.rs)

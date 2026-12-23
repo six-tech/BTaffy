@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 test "xml: leaf (60)" {
     provide { std.sys.SystemFs, std.sys.SystemStdio } {

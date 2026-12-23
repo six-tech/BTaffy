@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// Tolerance used when checking whether a box fits in a horizontal space, to absorb `f32`
 /// rounding errors (e.g. percentage widths and margins summing to 100%).

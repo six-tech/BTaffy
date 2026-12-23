@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ---------------------------------------------------------------------------
 // BlockContext float-delegation helpers (exact port of src/compute/block.rs)

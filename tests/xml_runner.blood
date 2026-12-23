@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// Failure record for a single XML layout fixture.
 @derive(Eq)

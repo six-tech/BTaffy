@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ---------------------------------------------------------------------------
 // Grid coordinate & TrackCounts helpers (extending src/tree_types.blood)

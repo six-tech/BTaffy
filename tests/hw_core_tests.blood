@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ===========================================================================
 // Shared test helpers for hand-written test suites

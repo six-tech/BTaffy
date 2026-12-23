@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ---------------------------------------------------------------------------
 // Grid item placement algorithm (exact port of grid/placement.rs)

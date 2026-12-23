@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ---------------------------------------------------------------------------
 // Implicit grid size estimation (port of grid/implicit_grid.rs)

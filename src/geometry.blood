@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// The simple absolute horizontal and vertical axis.
 @derive(Copy, Eq)
@@ -287,12 +287,12 @@ pub fn Size.mul(a: Size<f32>, b: Size<f32>) -> Size<f32> {
 
 /// Applies `f32_max` to each component separately.
 pub fn Size.f32_max(a: Size<f32>, b: Size<f32>) -> Size<f32> {
-    Size { width: taffy.f32_max(a.width, b.width), height: taffy.f32_max(a.height, b.height) }
+    Size { width: btaffy.f32_max(a.width, b.width), height: btaffy.f32_max(a.height, b.height) }
 }
 
 /// Applies `f32_min` to each component separately.
 pub fn Size.f32_min(a: Size<f32>, b: Size<f32>) -> Size<f32> {
-    Size { width: taffy.f32_min(a.width, b.width), height: taffy.f32_min(a.height, b.height) }
+    Size { width: btaffy.f32_min(a.width, b.width), height: btaffy.f32_min(a.height, b.height) }
 }
 
 /// Return true if both width and height are greater than `0.0`.

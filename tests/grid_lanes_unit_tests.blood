@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 priv fn lanes_assert_near(actual: f32, expected: f32) {
     assert f32_abs(actual - expected) < 0.01

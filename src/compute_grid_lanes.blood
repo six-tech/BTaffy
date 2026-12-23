@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ---------------------------------------------------------------------------
 // CSS Grid Lanes (Masonry) Layout Algorithm (exact port of grid/lanes.rs)

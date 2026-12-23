@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 priv fn make_zwsp_text(words: Vec<str>) -> str {
     let out: str = ""

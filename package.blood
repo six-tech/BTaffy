@@ -1,12 +1,12 @@
-/// Full port of Taffy v0.17.0 (CSS Flexbox, Grid, Grid Lanes, Block, Float, OOF, Calc, Rounding)
-/// to the Blood programming language.
+/// BTaffy — full port of Taffy v0.17.0 (CSS Flexbox, Grid, Grid Lanes, Block, Float, OOF, Calc,
+/// Rounding) to the Blood programming language.
 Package {
-    name: "taffy"
+    name: "btaffy"
     version: "0.17.0"
     caps: []
     test_caps: [.Fs, .Env, .Stdio]
     batches: [
-        Batch { name: "taffy", include: ["src/*.blood"] }
+        Batch { name: "btaffy", include: ["src/*.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["tests/*.blood"] }
     ]
 }

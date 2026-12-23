@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// An opaque 64-bit handle to a `calc()` expression, stored inside a `CompactLength`.
 /// Must be non-zero and have its low 3 bits clear (8-byte aligned / shifted by 3).

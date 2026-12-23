@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// Whether test Ahem text is horizontal or vertical (exact port of `taffy_test_helpers::WritingMode`).
 @derive(Copy, Eq, Show)

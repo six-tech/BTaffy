@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// The number of measure cache entries for each node in the tree.
 pub const LAYOUT_CACHE_SIZE: u64 = 9

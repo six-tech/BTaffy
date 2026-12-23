@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ---------------------------------------------------------------------------
 // Common alignment helpers (exact port of src/compute/common/alignment.rs)

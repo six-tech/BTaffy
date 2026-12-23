@@ -11,36 +11,36 @@ A complete, 100% pure-Blood port of [Taffy v0.17.0](https://github.com/DioxusLab
 - **Out-of-Flow Positioning** (`src/compute_oof.blood`): `position: absolute | fixed | relative | static | sticky`, containing-block hoisting across ancestors, static-position alignment, and grid/grid-lanes absolute area resolution.
 - **Sizing, `calc()`, Caching & Rounding**: `CompactLength` with `CalcPool` (`calc()`, `min()`, `max()`, `clamp()`, `fit-content()`), 9-entry clock `LayoutCache` with cache-mode eviction tracking, cumulative viewport `round_layout`, scrollable overflow calculation, and CSS attribute parsing (`src/style_parse.blood`).
 
-## Quickstart (`namespace taffy`)
+## Quickstart (`namespace btaffy`)
 
-Add `taffy` as a package dependency in your `package.blood` (e.g. `Dep { name: "taffy", source: .Path { path: "../taffy-blood" } }`):
+Add `btaffy` as a package dependency in your `package.blood` (e.g. `Dep { name: "btaffy", source: .Path { path: "../BTaffy" } }` or `Dep { name: "btaffy", source: .Git { url: "https://github.com/six-tech/Six.BTaffy", branch: "master" } }`):
 
 ```blood
 namespace demo
 
-pub fn example() -> taffy.Layout fails { taffy.TaffyError } {
-    let tree: taffy.TaffyTree<()> = taffy.TaffyTree.new()
+pub fn example() -> btaffy.Layout fails { btaffy.TaffyError } {
+    let tree: btaffy.TaffyTree<()> = btaffy.TaffyTree.new()
 
-    let child = tree.new_leaf(taffy.Style {
-        size: taffy.Size {
-            width: taffy.Dimension.percent(0.5)
-            height: taffy.DIM_AUTO
+    let child = tree.new_leaf(btaffy.Style {
+        size: btaffy.Size {
+            width: btaffy.Dimension.percent(0.5)
+            height: btaffy.DIM_AUTO
         }
     })
 
     let root = tree.new_with_children(
-        taffy.Style {
+        btaffy.Style {
             display: .Flex
-            size: taffy.Size {
-                width: taffy.Dimension.length(200.0)
-                height: taffy.Dimension.length(100.0)
+            size: btaffy.Size {
+                width: btaffy.Dimension.length(200.0)
+                height: btaffy.Dimension.length(100.0)
             }
-            justify_content: taffy.ALIGN_CONTENT_CENTER
+            justify_content: btaffy.ALIGN_CONTENT_CENTER
         },
         [child],
     )?
 
-    tree.compute_layout(root, taffy.Size.max_content_avail())?
+    tree.compute_layout(root, btaffy.Size.max_content_avail())?
     tree.layout(child)?
 }
 ```
@@ -50,9 +50,9 @@ pub fn example() -> taffy.Layout fails { taffy.TaffyError } {
 Use `TaffyTree<MyCtx>` with `compute_layout_with_measure` for text or custom leaf sizing, and `tree.calc_pool` (via `parse_dimension` / `CalcPool.push*`) for `calc()` expressions:
 
 ```blood
-tree.compute_layout_with_measure(root, taffy.Size.max_content_avail()) {
+tree.compute_layout_with_measure(root, btaffy.Size.max_content_avail()) {
     inputs, node_id, mut ctx, style, calc_pool =>
-        taffy.compute_leaf_layout(
+        btaffy.compute_leaf_layout(
             inputs,
             style,
             { h, basis => calc_pool.eval(h, basis) },

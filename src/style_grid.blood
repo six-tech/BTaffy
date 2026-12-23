@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 /// The maximum number of tracks in each direction from the start of the explicit grid.
 pub const MAX_GRID_TRACKS: u16 = 10_000

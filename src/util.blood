@@ -1,4 +1,4 @@
-namespace taffy
+namespace btaffy
 
 // ---------------------------------------------------------------------------
 // Float math helpers (exact Taffy v0.17.0 semantics)
