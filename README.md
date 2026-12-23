@@ -104,9 +104,11 @@ tree.compute_layout_with_measure(root, btaffy.Size.max_content_avail()) {
 
 ### Tests (`tests/`, 13 files + 7,360 XML fixtures)
 
-- **XML Fixture Runner & Suite**: `tests/xml_parser.blood`, `tests/test_measure.blood`, `tests/xml_runner.blood`, `tests/xml_parser_tests.blood`, `tests/xml_suite_tests.blood` (all **7,360** Taffy v0.17.0 XML fixtures across `leaf`, `contain`, `flex`, `block`, `float`, `blockflex`, `grid`, `blockgrid`, `gridflex`, and `grid_lanes`).
-- **Hand-Written Test Suites** (all 26 upstream files): `tests/hw_core_tests.blood`, `tests/hw_cache_oof_measure_tests.blood`, `tests/hw_engines_tests.blood`.
-- **Unit Test Suites**: `tests/style_tests.blood`, `tests/style_parse_tests.blood`, `tests/tree_tests.blood`, `tests/grid_unit_tests.blood`, `tests/grid_lanes_unit_tests.blood`.
+| Suite | Files | Coverage |
+|---|---|---|
+| **XML Fixture Runner & Suite** | `tests/xml_parser.blood`, `tests/test_measure.blood`, `tests/xml_runner.blood`, `tests/xml_parser_tests.blood`, `tests/xml_suite_tests.blood` | All **7,360** Taffy v0.17.0 XML fixtures across `leaf`, `contain`, `flex`, `block`, `float`, `blockflex`, `grid`, `blockgrid`, `gridflex`, and `grid_lanes`. |
+| **Hand-Written Test Suites** | `tests/hw_core_tests.blood`, `tests/hw_cache_oof_measure_tests.blood`, `tests/hw_engines_tests.blood` | All **26** upstream hand-written test files (`187` tests). |
+| **Unit Test Suites** | `tests/style_tests.blood`, `tests/style_parse_tests.blood`, `tests/tree_tests.blood`, `tests/grid_unit_tests.blood`, `tests/grid_lanes_unit_tests.blood` | Geometry, styles, CSS parser, `TaffyTree`, cache, rounding, OOF, Grid, and Grid Lanes unit tests (`135` tests). |
 
 ## Verification Commands
 
