@@ -1,0 +1,2239 @@
+namespace taffy
+
+// ===========================================================================
+// Helpers for caching, measure, oof_hoisting, relayout, overflow, calc suites
+// ===========================================================================
+
+priv fn hw_zwsp_text(words: [str]) -> str {
+    let out: str = ""
+    for i in 0..words.len() {
+        if i > 0 {
+            std.text.push_scalar(mut out, 0x200B)
+        }
+        out.push(words[i])
+    }
+    out
+}
+
+priv fn hw_measure_count(tree: TaffyTree<TestNodeContext>, node: NodeId) -> u64 {
+    match tree.get_node_context(node) {
+        .Some(c) => c.count
+        .None => 0
+    }
+}
+
+priv fn hw_assert_node_ids_eq(actual: [NodeId], expected: [NodeId]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn hw_leaf_style(width: f32, height: f32) -> Style {
+    Style { size: Size.from_lengths(width, height) }
+}
+
+// ===========================================================================
+// 1. caching.rs (9 tests)
+// ===========================================================================
+
+test "hw/caching: measure_count_flexbox" {
+    let taffy = hw_new_test_tree()
+    let leaf = taffy.new_leaf_with_context(Style.default(), TestNodeContext.fixed(50.0, 50.0))
+    let node = taffy.new_with_children(Style.default(), [leaf])?
+    for _ in 0..100 {
+        node = taffy.new_with_children(Style.default(), [node])?
+    }
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert hw_measure_count(taffy, leaf) == 6
+}
+
+test "hw/caching: measure_count_grid" {
+    let taffy = hw_new_test_tree()
+    let leaf = taffy.new_leaf_with_context(Style { display: .Grid }, TestNodeContext.fixed(50.0, 50.0))
+    let node = taffy.new_with_children(Style.default(), [leaf])?
+    for _ in 0..100 {
+        node = taffy.new_with_children(Style.default(), [node])?
+    }
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert hw_measure_count(taffy, leaf) == 6
+}
+
+test "hw/caching: measure_count_nested_grid" {
+    let taffy = hw_new_test_tree()
+    let text = TestNodeContext.ahem_text(hw_zwsp_text(["HH", "HH", "HH", "HH"]), .Horizontal)
+    let leaf = taffy.new_leaf_with_context(Style.default(), move text)
+    let inner = taffy.new_with_children(Style { display: .Grid }, [leaf])?
+    let middle = taffy.new_with_children(Style { display: .Grid }, [inner])?
+    let outer = taffy.new_with_children(
+        Style { display: .Grid, size: Size { width: Dimension.length(50.0), height: Dimension.auto() } },
+        [middle],
+    )?
+    taffy.compute_layout_with_measure(outer, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(leaf)?.size == Size { width: 50.0, height: 20.0 }
+    assert hw_measure_count(taffy, leaf) == 6
+}
+
+test "hw/caching: measure_count_grid_item_with_known_width" {
+    let taffy = hw_new_test_tree()
+    let text = TestNodeContext.ahem_text(hw_zwsp_text(["HH", "HH", "HH", "HH"]), .Horizontal)
+    let leaf = taffy.new_leaf_with_context(
+        Style { size: Size { width: Dimension.length(40.0), height: Dimension.auto() } },
+        move text,
+    )
+    let grid = taffy.new_with_children(Style { display: .Grid }, [leaf])?
+    taffy.compute_layout_with_measure(grid, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(grid)?.size == Size { width: 40.0, height: 20.0 }
+    assert taffy.layout(leaf)?.size == Size { width: 40.0, height: 20.0 }
+    assert hw_measure_count(taffy, leaf) == 3
+}
+
+test "hw/caching: measure_count_grid_item_in_fixed_track" {
+    let taffy = hw_new_test_tree()
+    let text = TestNodeContext.ahem_text(hw_zwsp_text(["HH", "HH", "HH", "HH"]), .Horizontal)
+    let leaf = taffy.new_leaf_with_context(
+        Style {
+            justify_self: .Some(ALIGN_ITEMS_START)
+            grid_column: line_grid_placement_from_index(1)
+        },
+        move text,
+    )
+    let sibling = taffy.new_leaf(Style {
+        size: Size.from_lengths(50.0, 50.0)
+        grid_column: line_grid_placement_from_index(2)
+    })
+    let grid = taffy.new_with_children(
+        Style {
+            display: .Grid
+            grid_template_columns: [GridTemplateComponent.length(100.0), GridTemplateComponent.auto()]
+        },
+        [leaf, sibling],
+    )?
+    taffy.compute_layout_with_measure(grid, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(grid)?.size == Size { width: 150.0, height: 50.0 }
+    assert taffy.layout(leaf)?.size == Size { width: 80.0, height: 50.0 }
+    assert hw_measure_count(taffy, leaf) == 3
+}
+
+test "hw/caching: measure_count_flex_in_grid" {
+    let dirs: [FlexDirection; 2] = [.Row, .Column]
+    let expected_counts: [u64; 2] = [9, 10]
+    for i in 0..2 {
+        let flex_direction = dirs[i]
+        let expected_count = expected_counts[i]
+        let taffy = hw_new_test_tree()
+        let text = TestNodeContext.ahem_text(hw_zwsp_text(["HH", "HH", "HH", "HH"]), .Horizontal)
+        let leaf = taffy.new_leaf_with_context(Style.default(), move text)
+        let flex = taffy.new_with_children(Style { display: .Flex, flex_direction }, [leaf])?
+        let grid = taffy.new_with_children(
+            Style { display: .Grid, size: Size { width: Dimension.length(50.0), height: Dimension.auto() } },
+            [flex],
+        )?
+        taffy.compute_layout_with_measure(grid, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+            hw_test_measure_function(inp, nid, mut ctx, st, pool)
+        }?
+        assert taffy.layout(leaf)?.size == Size { width: 50.0, height: 20.0 }
+        assert hw_measure_count(taffy, leaf) == expected_count
+    }
+}
+
+priv fn hw_make_grid_block_item(mut taffy: TaffyTree<TestNodeContext>, row: i16) -> NodeId fails { TaffyError } {
+    let leaf = taffy.new_leaf_with_context(Style.default(), TestNodeContext.fixed(100.0, 19.0))
+    taffy.new_with_children(
+        Style {
+            display: .Block
+            grid_row: Line { start: grid_line(row), end: grid_line(row + 1) }
+            grid_column: Line { start: grid_line(1), end: grid_line(2) }
+        },
+        [leaf],
+    )?
+}
+
+test "hw/caching: grid_block_item_height_not_polluted_by_width_measure" {
+    let taffy = hw_new_test_tree()
+    let a = hw_make_grid_block_item(mut taffy, 1)?
+    let b = hw_make_grid_block_item(mut taffy, 2)?
+    let c = hw_make_grid_block_item(mut taffy, 3)?
+    let container = taffy.new_with_children(
+        Style {
+            display: .Grid
+            grid_template_columns: [GridTemplateComponent.percent(0.6), GridTemplateComponent.auto()]
+            size: Size { width: Dimension.length(1000.0), height: Dimension.auto() }
+        },
+        [a, b, c],
+    )?
+    taffy.compute_layout_with_measure(container, hw_definite_sq(1000.0)) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    let nodes: [NodeId; 3] = [a, b, c]
+    for idx in 0..3 {
+        let layout = taffy.layout(nodes[idx])?
+        assert layout.size.height == 19.0
+        assert layout.location.y == 19.0 * idx.to_f32()
+    }
+}
+
+test "hw/caching: grid_item_spanning_only_unaffected_tracks_is_not_measured" {
+    let taffy = hw_new_test_tree()
+    let text = TestNodeContext.ahem_text("HH HH HH HH", .Horizontal)
+    let leaf = taffy.new_leaf_with_context(
+        Style { grid_column: Line { start: grid_line(2), end: grid_line(3) } },
+        move text,
+    )
+    let grid = taffy.new_with_children(
+        Style {
+            display: .Grid
+            size: Size.from_lengths(400.0, 50.0)
+            grid_template_columns: [
+                GridTemplateComponent.length(100.0),
+                GridTemplateComponent.minmax(MinTrackSizingFunction.length(0.0), MaxTrackSizingFunction.fr(1.0)),
+            ]
+            grid_template_rows: [GridTemplateComponent.length(50.0)]
+        },
+        [leaf],
+    )?
+    taffy.compute_layout_with_measure(grid, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(leaf)?.size.width == 300.0
+    assert hw_measure_count(taffy, leaf) == 1
+}
+
+test "hw/caching: measure_count_grid_lanes_item_in_definite_flexible_tracks" {
+    let taffy = hw_new_test_tree()
+    let text = TestNodeContext.ahem_text(hw_zwsp_text(["HH", "HH", "HH", "HH"]), .Horizontal)
+    let leaf = taffy.new_leaf_with_context(Style.default(), move text)
+    let lanes = taffy.new_with_children(
+        Style {
+            display: .GridLanes
+            size: Size { width: Dimension.length(100.0), height: Dimension.auto() }
+            grid_template_columns: [GridTemplateComponent.fr(1.0), GridTemplateComponent.fr(1.0)]
+        },
+        [leaf],
+    )?
+    taffy.compute_layout_with_measure(lanes, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(leaf)?.size == Size { width: 50.0, height: 20.0 }
+    assert hw_measure_count(taffy, leaf) == 3
+}
+
+// ===========================================================================
+// 2. measure.rs (19 tests: 16 in mod measure + 3 in mod flex_measurement)
+// ===========================================================================
+
+test "hw/measure: measure_root" {
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf_with_context(Style.default(), TestNodeContext.fixed(100.0, 100.0))
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(node)?.size.width == 100.0
+    assert taffy.layout(node)?.size.height == 100.0
+}
+
+test "hw/measure: measure_child" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf_with_context(Style.default(), TestNodeContext.fixed(100.0, 100.0))
+    let node = taffy.new_with_children(Style.default(), [child])?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(node)?.size.width == 100.0
+    assert taffy.layout(node)?.size.height == 100.0
+    assert taffy.layout(child)?.size.width == 100.0
+    assert taffy.layout(child)?.size.height == 100.0
+}
+
+test "hw/measure: measure_child_constraint" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf_with_context(Style.default(), TestNodeContext.fixed(100.0, 100.0))
+    let node = taffy.new_with_children(
+        Style { size: Size { width: Dimension.length(50.0), height: Dimension.auto() } },
+        [child],
+    )?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(node)?.size.width == 50.0
+    assert taffy.layout(node)?.size.height == 100.0
+    assert taffy.layout(child)?.size.width == 100.0
+    assert taffy.layout(child)?.size.height == 100.0
+}
+
+test "hw/measure: measure_child_constraint_padding_parent" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf_with_context(Style.default(), TestNodeContext.fixed(100.0, 100.0))
+    let node = taffy.new_with_children(
+        Style {
+            size: Size { width: Dimension.length(50.0), height: Dimension.auto() }
+            padding: Rect.length_lp(10.0)
+        },
+        [child],
+    )?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(node)?.location == Point { x: 0.0, y: 0.0 }
+    assert taffy.layout(node)?.size == Size { width: 50.0, height: 120.0 }
+    assert taffy.layout(child)?.location == Point { x: 10.0, y: 10.0 }
+    assert taffy.layout(child)?.size == Size { width: 100.0, height: 100.0 }
+}
+
+test "hw/measure: measure_child_with_flex_grow" {
+    let taffy = hw_new_test_tree()
+    let child0 = taffy.new_leaf(Style { size: Size.from_lengths(50.0, 50.0) })
+    let child1 = taffy.new_leaf_with_context(Style { flex_grow: 1.0 }, TestNodeContext.fixed(50.0, 50.0))
+    let node = taffy.new_with_children(
+        Style { size: Size { width: Dimension.length(100.0), height: Dimension.auto() } },
+        [child0, child1],
+    )?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child1)?.size == Size { width: 50.0, height: 50.0 }
+}
+
+test "hw/measure: measure_child_with_flex_shrink" {
+    let taffy = hw_new_test_tree()
+    let child0 = taffy.new_leaf(Style { size: Size.from_lengths(50.0, 50.0), flex_shrink: 0.0 })
+    let child1 = taffy.new_leaf_with_context(Style.default(), TestNodeContext.fixed(100.0, 50.0))
+    let node = taffy.new_with_children(
+        Style { size: Size { width: Dimension.length(100.0), height: Dimension.auto() } },
+        [child0, child1],
+    )?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child1)?.size == Size { width: 100.0, height: 50.0 }
+}
+
+test "hw/measure: remeasure_child_after_growing" {
+    let taffy = hw_new_test_tree()
+    let child0 = taffy.new_leaf(Style { size: Size.from_lengths(50.0, 50.0) })
+    let child1 = taffy.new_leaf_with_context(Style { flex_grow: 1.0 }, TestNodeContext.aspect_ratio(10.0, 2.0))
+    let node = taffy.new_with_children(
+        Style {
+            size: Size { width: Dimension.length(100.0), height: Dimension.auto() }
+            align_items: ALIGN_ITEMS_START
+        },
+        [child0, child1],
+    )?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child1)?.size == Size { width: 50.0, height: 100.0 }
+}
+
+test "hw/measure: remeasure_child_after_shrinking" {
+    let taffy = hw_new_test_tree()
+    let child0 = taffy.new_leaf(Style { size: Size.from_lengths(50.0, 50.0), flex_shrink: 0.0 })
+    let child1 = taffy.new_leaf_with_context(Style.default(), TestNodeContext.aspect_ratio(100.0, 2.0))
+    let node = taffy.new_with_children(
+        Style {
+            size: Size { width: Dimension.length(100.0), height: Dimension.auto() }
+            align_items: ALIGN_ITEMS_START
+        },
+        [child0, child1],
+    )?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child1)?.size == Size { width: 100.0, height: 200.0 }
+}
+
+test "hw/measure: remeasure_child_after_stretching" {
+    let taffy: TaffyTree<()> = TaffyTree.new()
+    let child = taffy.new_leaf_with_context(Style.default(), ())
+    let node = taffy.new_with_children(Style { size: Size.from_lengths(100.0, 100.0) }, [child])?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inputs, _nid, mut _ctx, style, _pool =>
+        compute_leaf_layout(
+            inputs,
+            style,
+            no_calc,
+            { known_dimensions, _avail =>
+                let height = known_dimensions.height ?? 50.0
+                let width = known_dimensions.width ?? height
+                Size { width, height }
+            },
+        )
+    }?
+    assert taffy.layout(child)?.size == Size { width: 100.0, height: 100.0 }
+}
+
+test "hw/measure: width_overrides_measure" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf_with_context(
+        Style { size: Size { width: Dimension.length(50.0), height: Dimension.auto() } },
+        TestNodeContext.fixed(100.0, 100.0),
+    )
+    let node = taffy.new_with_children(Style.default(), [child])?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child)?.size == Size { width: 50.0, height: 100.0 }
+}
+
+test "hw/measure: height_overrides_measure" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf_with_context(
+        Style { size: Size { width: Dimension.auto(), height: Dimension.length(50.0) } },
+        TestNodeContext.fixed(100.0, 100.0),
+    )
+    let node = taffy.new_with_children(Style.default(), [child])?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child)?.size == Size { width: 100.0, height: 50.0 }
+}
+
+test "hw/measure: flex_basis_overrides_measure" {
+    let taffy = hw_new_test_tree()
+    let child0 = taffy.new_leaf(Style { flex_basis: Dimension.length(50.0), flex_grow: 1.0 })
+    let child1 = taffy.new_leaf_with_context(
+        Style { flex_basis: Dimension.length(50.0), flex_grow: 1.0 },
+        TestNodeContext.fixed(100.0, 100.0),
+    )
+    let node = taffy.new_with_children(
+        Style { size: Size.from_lengths(200.0, 100.0) },
+        [child0, child1],
+    )?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child0)?.size == Size { width: 100.0, height: 100.0 }
+    assert taffy.layout(child1)?.size == Size { width: 100.0, height: 100.0 }
+}
+
+test "hw/measure: stretch_overrides_measure" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf_with_context(Style.default(), TestNodeContext.fixed(50.0, 50.0))
+    let node = taffy.new_with_children(Style { size: Size.from_lengths(100.0, 100.0) }, [child])?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child)?.size == Size { width: 50.0, height: 100.0 }
+}
+
+test "hw/measure: explicit_min_main_size_skips_min_content_measurement" {
+    let taffy: TaffyTree<()> = TaffyTree.new()
+    let child = taffy.new_leaf_with_context(
+        Style { min_size: Size { width: LengthPercentageAuto.length(10.0), height: LengthPercentageAuto.auto() } },
+        (),
+    )
+    let root = taffy.new_with_children(Style.default(), [child])?
+    let saw_min_content = false
+    taffy.compute_layout_with_measure(root, Size.max_content_avail()) { inputs, _nid, mut _ctx, _style, _pool =>
+        if inputs.available_space.width is .MinContent {
+            saw_min_content = true
+        }
+        LayoutOutput.from_outer_size(Size { width: 10.0, height: 10.0 })
+    }?
+    assert !saw_min_content
+}
+
+test "hw/measure: measure_absolute_child" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf_with_context(Style { position: .Absolute }, TestNodeContext.fixed(50.0, 50.0))
+    let node = taffy.new_with_children(Style { size: Size.from_lengths(100.0, 100.0) }, [child])?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child)?.size == Size { width: 50.0, height: 50.0 }
+}
+
+test "hw/measure: ignore_invalid_measure" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style { flex_grow: 1.0 })
+    let node = taffy.new_with_children(Style { size: Size.from_lengths(100.0, 100.0) }, [child])?
+    taffy.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    assert taffy.layout(child)?.size == Size { width: 100.0, height: 100.0 }
+}
+
+priv fn hw_requested_size(size: Size<f32>, axis: RequestedAxis) -> Size<f32> {
+    match axis {
+        .Both => size
+        .Horizontal => Size { width: size.width, height: 0.0 }
+        .Vertical => Size { width: 0.0, height: size.height }
+    }
+}
+
+priv fn hw_assert_flex_size(
+    style: Style,
+    known_dimensions: Size<Option<f32>>,
+    axis: RequestedAxis,
+    expected: Size<f32>,
+) fails { TaffyError } {
+    let empties: [bool; 2] = [false, true]
+    for ei in 0..2 {
+        let empty = empties[ei]
+        let tree: TaffyTree<()> = TaffyTree.new()
+        let container = if empty {
+            tree.new_leaf(style.clone())
+        } else {
+            let child = tree.new_leaf(Style.default())
+            tree.new_with_children(style.clone(), [child])?
+        }
+        let inputs = LayoutInput { run_mode: .PerformLayout, known_dimensions, ..LAYOUT_INPUT_HIDDEN }
+        let layout = compute_flexbox_layout(mut tree, container, inputs) { inp, _nid, mut _ctx, st, pool =>
+            compute_leaf_layout(inp, st, { h, b => pool.eval(h, b) }, { _k, _a => SIZE_ZERO })
+        }.size
+        let measure = compute_flexbox_layout(
+            mut tree,
+            container,
+            LayoutInput { run_mode: .ComputeSize, axis, ..inputs },
+        ) { inp, _nid, mut _ctx, st, pool =>
+            compute_leaf_layout(inp, st, { h, b => pool.eval(h, b) }, { _k, _a => SIZE_ZERO })
+        }.size
+        assert hw_requested_size(layout, axis) == expected
+        assert hw_requested_size(measure, axis) == expected
+    }
+}
+
+test "hw/measure/flex_measurement: known_cross_size_obeys_min_max_and_padding_border_floor" {
+    hw_assert_flex_size(
+        Style { min_size: Size { width: LengthPercentageAuto.auto(), height: LengthPercentageAuto.length(30.0) } },
+        Size { width: .Some(100.0), height: .Some(20.0) },
+        .Both,
+        Size { width: 100.0, height: 30.0 },
+    )?
+    hw_assert_flex_size(
+        Style { max_size: Size { width: LengthPercentageAuto.auto(), height: LengthPercentageAuto.length(30.0) } },
+        Size { width: .Some(100.0), height: .Some(40.0) },
+        .Both,
+        Size { width: 100.0, height: 30.0 },
+    )?
+    hw_assert_flex_size(
+        Style {
+            padding: Rect { top: LengthPercentage.length(15.0), ..Rect.zero_lp() }
+            border: Rect { bottom: LengthPercentage.length(10.0), ..Rect.zero_lp() }
+            overflow: Point { x: .Scroll, y: .Visible }
+            scrollbar_width: 6.0
+        },
+        Size { width: .Some(100.0), height: .Some(20.0) },
+        .Both,
+        Size { width: 100.0, height: 25.0 },
+    )?
+    let expected_h: f32 = 2.1 + (10.2 + 6.0) - 6.0
+    hw_assert_flex_size(
+        Style {
+            padding: Rect { top: LengthPercentage.length(2.1), ..Rect.zero_lp() }
+            border: Rect { bottom: LengthPercentage.length(10.2), ..Rect.zero_lp() }
+            overflow: Point { x: .Scroll, y: .Visible }
+            scrollbar_width: 6.0
+        },
+        Size { width: .Some(100.0), height: .Some(10.0) },
+        .Both,
+        Size { width: 100.0, height: expected_h },
+    )?
+}
+
+test "hw/measure/flex_measurement: horizontal_only_cross_size_obeys_constraints" {
+    hw_assert_flex_size(
+        Style {
+            flex_direction: .Column
+            min_size: Size { width: LengthPercentageAuto.length(30.0), height: LengthPercentageAuto.auto() }
+        },
+        Size { width: .Some(20.0), height: .None },
+        .Horizontal,
+        Size { width: 30.0, height: 0.0 },
+    )?
+}
+
+test "hw/measure/flex_measurement: known_fractional_main_size_is_not_reconstructed_from_inner_size" {
+    let dirs: [FlexDirection; 2] = [.Row, .Column]
+    let expecteds: [Size<f32>; 2] = [Size { width: 12.3, height: 100.0 }, Size { width: 100.0, height: 12.3 }]
+    for i in 0..2 {
+        let expected = expecteds[i]
+        hw_assert_flex_size(
+            Style {
+                flex_direction: dirs[i]
+                size: Size.from_lengths(expected.width, expected.height)
+                padding: Rect { top: LengthPercentage.length(2.1), left: LengthPercentage.length(2.1), ..Rect.zero_lp() }
+            },
+            SIZE_NONE,
+            .Both,
+            expected,
+        )?
+    }
+}
+
+// ===========================================================================
+// 3. oof_hoisting.rs (13 tests)
+// ===========================================================================
+
+test "hw/oof_hoisting: absolute_skips_static_parent" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let display = displays[di]
+        let tree: TaffyTree<()> = TaffyTree.new()
+        let abs = tree.new_leaf(Style {
+            position: .Absolute
+            inset: Rect {
+                left: LengthPercentageAuto.length(10.0)
+                top: LengthPercentageAuto.length(20.0)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(30.0, 30.0)
+        })
+        let static_parent = tree.new_with_children(
+            Style {
+                display
+                margin: Rect {
+                    left: LengthPercentageAuto.length(40.0)
+                    top: LengthPercentageAuto.length(40.0)
+                    right: LengthPercentageAuto.auto()
+                    bottom: LengthPercentageAuto.auto()
+                }
+                size: Size.from_lengths(50.0, 50.0)
+            },
+            [abs],
+        )?
+        let cb = tree.new_with_children(
+            Style { display, position: .Relative, size: Size.from_lengths(200.0, 200.0) },
+            [static_parent],
+        )?
+        tree.compute_layout(cb, Size.max_content_avail())?
+        let layout = tree.layout(abs)?
+        assert layout.location == Point { x: 10.0, y: 20.0 }
+        assert layout.size == Size { width: 30.0, height: 30.0 }
+    }
+}
+
+test "hw/oof_hoisting: hoisted_children_are_in_document_order" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let display = displays[di]
+        let tree: TaffyTree<()> = TaffyTree.new()
+        let abs_style = Style { position: .Absolute, size: Size.from_lengths(10.0, 10.0) }
+        let inflow_style = Style { display, size: Size.from_lengths(20.0, 20.0) }
+
+        let direct_a = tree.new_leaf(abs_style.clone())
+        let nested_b = tree.new_leaf(abs_style.clone())
+        let static_b = tree.new_with_children(inflow_style.clone(), [nested_b])?
+        let nested_c = tree.new_leaf(abs_style.clone())
+        let static_c = tree.new_with_children(inflow_style.clone(), [nested_c])?
+        let direct_d = tree.new_leaf(abs_style.clone())
+        let nested_e = tree.new_leaf(abs_style)
+        let static_e = tree.new_with_children(inflow_style, [nested_e])?
+        let cb = tree.new_with_children(
+            Style {
+                display
+                position: .Relative
+                flex_wrap: .WrapReverse
+                flex_direction: .RowReverse
+                size: Size.from_lengths(50.0, 200.0)
+            },
+            [direct_a, static_b, static_c, direct_d, static_e],
+        )?
+        tree.compute_layout(cb, Size.max_content_avail())?
+        hw_assert_node_ids_eq(tree.hoisted_children(cb)?, [direct_a, nested_b, nested_c, direct_d, nested_e])
+    }
+}
+
+test "hw/oof_hoisting: static_position_is_containing_block_relative" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let display = displays[di]
+        let tree: TaffyTree<()> = TaffyTree.new()
+        let abs = tree.new_leaf(Style { position: .Absolute, size: Size.from_lengths(30.0, 30.0) })
+        let sibling = tree.new_leaf(hw_leaf_style(50.0, 50.0))
+        let static_parent = tree.new_with_children(
+            Style {
+                display
+                margin: Rect {
+                    left: LengthPercentageAuto.length(40.0)
+                    top: LengthPercentageAuto.length(40.0)
+                    right: LengthPercentageAuto.auto()
+                    bottom: LengthPercentageAuto.auto()
+                }
+                size: Size.from_lengths(100.0, 100.0)
+            },
+            [sibling, abs],
+        )?
+        let cb = tree.new_with_children(
+            Style { display, position: .Relative, size: Size.from_lengths(200.0, 200.0) },
+            [static_parent],
+        )?
+        tree.compute_layout(cb, Size.max_content_avail())?
+        let expected: Point<f32> = match display {
+            .Block => Point { x: 40.0, y: 90.0 }
+            .Flex => Point { x: 40.0, y: 40.0 }
+            .Grid => Point { x: 40.0, y: 40.0 }
+            _ => POINT_ZERO
+        }
+        assert tree.layout(abs)?.location == expected
+    }
+}
+
+test "hw/oof_hoisting: fixed_hoists_to_root" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let fixed = tree.new_leaf(Style {
+        position: .Fixed
+        inset: Rect {
+            left: LengthPercentageAuto.length(5.0)
+            top: LengthPercentageAuto.length(5.0)
+            right: LengthPercentageAuto.auto()
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(10.0, 10.0)
+    })
+    let positioned_parent = tree.new_with_children(
+        Style {
+            position: .Relative
+            margin: Rect {
+                left: LengthPercentageAuto.length(50.0)
+                top: LengthPercentageAuto.length(50.0)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(50.0, 50.0)
+        },
+        [fixed],
+    )?
+    let root = tree.new_with_children(Style { size: Size.from_lengths(200.0, 200.0) }, [positioned_parent])?
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.layout(fixed)?.location == Point { x: 5.0, y: 5.0 }
+}
+
+test "hw/oof_hoisting: absolute_within_absolute" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let inner = tree.new_leaf(Style {
+        position: .Absolute
+        inset: Rect {
+            right: LengthPercentageAuto.length(0.0)
+            bottom: LengthPercentageAuto.length(0.0)
+            left: LengthPercentageAuto.auto()
+            top: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(10.0, 10.0)
+    })
+    let outer = tree.new_with_children(
+        Style {
+            position: .Absolute
+            inset: Rect {
+                left: LengthPercentageAuto.length(20.0)
+                top: LengthPercentageAuto.length(20.0)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(50.0, 50.0)
+        },
+        [inner],
+    )?
+    let root = tree.new_with_children(Style { size: Size.from_lengths(200.0, 200.0) }, [outer])?
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.layout(outer)?.location == Point { x: 20.0, y: 20.0 }
+    assert tree.layout(inner)?.location == Point { x: 40.0, y: 40.0 }
+}
+
+test "hw/oof_hoisting: fixed_within_absolute_hoists_to_root" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let fixed = tree.new_leaf(Style {
+        position: .Fixed
+        inset: Rect {
+            left: LengthPercentageAuto.length(1.0)
+            top: LengthPercentageAuto.length(2.0)
+            right: LengthPercentageAuto.auto()
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(10.0, 10.0)
+    })
+    let abs = tree.new_with_children(
+        Style {
+            position: .Absolute
+            inset: Rect {
+                left: LengthPercentageAuto.length(20.0)
+                top: LengthPercentageAuto.length(20.0)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(50.0, 50.0)
+        },
+        [fixed],
+    )?
+    let cb = tree.new_with_children(
+        Style {
+            position: .Relative
+            margin: Rect {
+                left: LengthPercentageAuto.length(30.0)
+                top: LengthPercentageAuto.length(30.0)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(100.0, 100.0)
+        },
+        [abs],
+    )?
+    let root = tree.new_with_children(Style { size: Size.from_lengths(200.0, 200.0) }, [cb])?
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.layout(abs)?.location == Point { x: 20.0, y: 20.0 }
+    assert tree.layout(fixed)?.location == Point { x: 1.0, y: 2.0 }
+}
+
+test "hw/oof_hoisting: hoisting_survives_cache_hits" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let abs = tree.new_leaf(Style {
+        position: .Absolute
+        inset: Rect {
+            left: LengthPercentageAuto.length(10.0)
+            top: LengthPercentageAuto.length(20.0)
+            right: LengthPercentageAuto.auto()
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(30.0, 30.0)
+    })
+    let static_ancestor = tree.new_with_children(hw_leaf_style(50.0, 50.0), [abs])?
+    for _ in 0..3 {
+        static_ancestor = tree.new_with_children(hw_leaf_style(50.0, 50.0), [static_ancestor])?
+    }
+    let cb = tree.new_with_children(
+        Style { position: .Relative, size: Size.from_lengths(200.0, 200.0) },
+        [static_ancestor],
+    )?
+
+    tree.compute_layout(cb, Size.max_content_avail())?
+    assert tree.layout(abs)?.location == Point { x: 10.0, y: 20.0 }
+
+    tree.compute_layout(cb, Size.max_content_avail())?
+    assert tree.layout(abs)?.location == Point { x: 10.0, y: 20.0 }
+
+    tree.mark_dirty(cb)?
+    tree.compute_layout(cb, Size.max_content_avail())?
+    assert tree.layout(abs)?.location == Point { x: 10.0, y: 20.0 }
+
+    let new_style: Style = tree.style(abs)?.to_owned()
+    new_style.inset.left = LengthPercentageAuto.length(15.0)
+    tree.set_style(abs, move new_style)?
+    tree.compute_layout(cb, Size.max_content_avail())?
+    assert tree.layout(abs)?.location == Point { x: 15.0, y: 20.0 }
+}
+
+test "hw/oof_hoisting: cached_root_does_not_duplicate_hoisted_children" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let fixed = tree.new_leaf(Style { position: .Fixed, size: Size.from_lengths(30.0, 30.0) })
+    let inner = tree.new_with_children(hw_leaf_style(50.0, 50.0), [fixed])?
+    let root = tree.new_with_children(hw_leaf_style(200.0, 200.0), [inner])?
+
+    tree.compute_layout(root, Size.max_content_avail())?
+    hw_assert_node_ids_eq(tree.hoisted_children(root)?, [fixed])
+
+    tree.compute_layout(root, Size.max_content_avail())?
+    hw_assert_node_ids_eq(tree.hoisted_children(root)?, [fixed])
+
+    tree.mark_dirty(root)?
+    tree.compute_layout(root, Size.max_content_avail())?
+    hw_assert_node_ids_eq(tree.hoisted_children(root)?, [fixed])
+}
+
+test "hw/oof_hoisting: rounding_uses_containing_block_offsets" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    tree.enable_rounding()
+    let abs = tree.new_leaf(Style {
+        position: .Absolute
+        inset: Rect {
+            left: LengthPercentageAuto.length(10.6)
+            top: LengthPercentageAuto.length(10.6)
+            right: LengthPercentageAuto.auto()
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(10.0, 10.0)
+    })
+    let static_parent = tree.new_with_children(hw_leaf_style(50.0, 50.0), [abs])?
+    let cb = tree.new_with_children(
+        Style {
+            position: .Relative
+            margin: Rect {
+                left: LengthPercentageAuto.length(20.3)
+                top: LengthPercentageAuto.length(20.3)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(100.0, 100.0)
+        },
+        [static_parent],
+    )?
+    let root = tree.new_with_children(Style { size: Size.from_lengths(200.0, 200.0) }, [cb])?
+
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.layout(cb)?.location == Point { x: 20.0, y: 20.0 }
+    assert tree.layout(abs)?.location == Point { x: 11.0, y: 11.0 }
+}
+
+test "hw/oof_hoisting: claim_change_relayouts_with_hot_cache" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let abs = tree.new_leaf(Style {
+        position: .Absolute
+        inset: Rect {
+            left: LengthPercentageAuto.length(10.0)
+            top: LengthPercentageAuto.length(20.0)
+            right: LengthPercentageAuto.auto()
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(30.0, 30.0)
+    })
+    let middle_style = Style {
+        margin: Rect {
+            left: LengthPercentageAuto.length(40.0)
+            top: LengthPercentageAuto.length(40.0)
+            right: LengthPercentageAuto.auto()
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(50.0, 50.0)
+    }
+    let middle = tree.new_with_children(middle_style.clone(), [abs])?
+    let cb = tree.new_with_children(
+        Style { position: .Relative, size: Size.from_lengths(200.0, 200.0) },
+        [middle],
+    )?
+
+    tree.compute_layout(cb, Size.max_content_avail())?
+    assert tree.layout(abs)?.location == Point { x: 10.0, y: 20.0 }
+
+    let positioned_middle = middle_style.clone()
+    positioned_middle.position = .Relative
+    tree.set_style(middle, move positioned_middle)?
+    tree.compute_layout(cb, Size.max_content_avail())?
+    assert tree.layout(abs)?.location == Point { x: 10.0, y: 20.0 }
+    assert tree.layout(middle)?.location == Point { x: 40.0, y: 40.0 }
+
+    tree.set_style(middle, move middle_style)?
+    tree.compute_layout(cb, Size.max_content_avail())?
+    assert tree.layout(abs)?.location == Point { x: 10.0, y: 20.0 }
+    assert tree.layout(middle)?.location == Point { x: 40.0, y: 40.0 }
+}
+
+test "hw/oof_hoisting: fixed_claim_change_relayouts_with_hot_cache" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let fixed = tree.new_leaf(Style {
+        position: .Fixed
+        inset: Rect {
+            left: LengthPercentageAuto.length(5.0)
+            top: LengthPercentageAuto.length(5.0)
+            right: LengthPercentageAuto.auto()
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(10.0, 10.0)
+    })
+    let abs = tree.new_with_children(
+        Style {
+            position: .Absolute
+            inset: Rect {
+                left: LengthPercentageAuto.length(50.0)
+                top: LengthPercentageAuto.length(50.0)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(80.0, 80.0)
+        },
+        [fixed],
+    )?
+    let root = tree.new_with_children(Style { size: Size.from_lengths(200.0, 200.0) }, [abs])?
+
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.layout(fixed)?.location == Point { x: 5.0, y: 5.0 }
+    assert tree.layout(abs)?.location == Point { x: 50.0, y: 50.0 }
+
+    let new_fixed_style: Style = tree.style(fixed)?.to_owned()
+    new_fixed_style.inset.left = LengthPercentageAuto.length(7.0)
+    tree.set_style(fixed, move new_fixed_style)?
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.layout(fixed)?.location == Point { x: 7.0, y: 5.0 }
+}
+
+test "hw/oof_hoisting: content_change_inside_hoisted_subtree" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let inner = tree.new_leaf(hw_leaf_style(10.0, 10.0))
+    let abs = tree.new_with_children(
+        Style {
+            position: .Absolute
+            inset: Rect {
+                left: LengthPercentageAuto.length(10.0)
+                top: LengthPercentageAuto.length(10.0)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+        },
+        [inner],
+    )?
+    let static_parent = tree.new_with_children(hw_leaf_style(50.0, 50.0), [abs])?
+    let cb = tree.new_with_children(
+        Style { position: .Relative, size: Size.from_lengths(200.0, 200.0) },
+        [static_parent],
+    )?
+
+    tree.compute_layout(cb, Size.max_content_avail())?
+    assert tree.layout(abs)?.size == Size { width: 10.0, height: 10.0 }
+
+    tree.set_style(inner, hw_leaf_style(20.0, 30.0))?
+    tree.compute_layout(cb, Size.max_content_avail())?
+    assert tree.layout(abs)?.size == Size { width: 20.0, height: 30.0 }
+}
+
+test "hw/oof_hoisting: hiding_an_ancestor_zeroes_out_of_flow_layout" {
+    let positions: [Position; 2] = [.Absolute, .Fixed]
+    let parent_positions: [Position; 2] = [.Static, .Relative]
+    for pi in 0..2 {
+        for ppi in 0..2 {
+            let tree: TaffyTree<()> = TaffyTree.new()
+            let oof = tree.new_leaf(Style { position: positions[pi], ..hw_leaf_style(30.0, 30.0) })
+            let parent_style = Style { position: parent_positions[ppi], ..hw_leaf_style(50.0, 50.0) }
+            let parent = tree.new_with_children(parent_style.clone(), [oof])?
+            let root = tree.new_with_children(hw_leaf_style(200.0, 200.0), [parent])?
+
+            tree.compute_layout(root, Size.max_content_avail())?
+            assert tree.layout(oof)?.size == Size { width: 30.0, height: 30.0 }
+
+            tree.set_style(parent, Style { display: .None, ..parent_style })?
+            tree.compute_layout(root, Size.max_content_avail())?
+            assert tree.unrounded_layout(oof).size == SIZE_ZERO
+            assert tree.layout(oof)?.size == SIZE_ZERO
+        }
+    }
+}
+
+// ===========================================================================
+// 4. relayout.rs (12 tests)
+// ===========================================================================
+
+test "hw/relayout: relayout" {
+    let taffy = hw_new_test_tree()
+    let node1 = taffy.new_leaf(Style { size: Size.from_lengths(8.0, 80.0) })
+    let node0 = taffy.new_with_children(
+        Style { align_self: .Some(ALIGN_ITEMS_CENTER), size: Size.auto_dim() },
+        [node1],
+    )?
+    let node = taffy.new_with_children(Style { size: Size.from_percent(1.0, 1.0) }, [node0])?
+    taffy.compute_layout(node, hw_definite_sq(100.0))?
+    let initial = taffy.layout(node)?.location
+    let initial0 = taffy.layout(node0)?.location
+    let initial1 = taffy.layout(node1)?.location
+    for _ in 1..10 {
+        taffy.compute_layout(node, hw_definite_sq(100.0))?
+        assert taffy.layout(node)?.location == initial
+        assert taffy.layout(node0)?.location == initial0
+        assert taffy.layout(node1)?.location == initial1
+    }
+}
+
+test "hw/relayout: toggle_root_display_none" {
+    let hidden_style = Style { display: .None, size: Size.from_lengths(100.0, 100.0) }
+    let flex_style = Style { display: .Flex, size: Size.from_lengths(100.0, 100.0) }
+
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf(hidden_style.clone())
+
+    taffy.compute_layout(node, Size.max_content_avail())?
+    let l1 = taffy.layout(node)?
+    assert l1.location == POINT_ZERO
+    assert l1.size == SIZE_ZERO
+
+    taffy.set_style(node, move flex_style)?
+    taffy.compute_layout(node, Size.max_content_avail())?
+    let l2 = taffy.layout(node)?
+    assert l2.location == POINT_ZERO
+    assert l2.size == Size { width: 100.0, height: 100.0 }
+
+    taffy.set_style(node, move hidden_style)?
+    taffy.compute_layout(node, Size.max_content_avail())?
+    let l3 = taffy.layout(node)?
+    assert l3.location == POINT_ZERO
+    assert l3.size == SIZE_ZERO
+}
+
+test "hw/relayout: toggle_root_display_none_with_children" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style { size: Size.from_lengths(800.0, 100.0) })
+    let parent = taffy.new_with_children(Style { size: Size.from_lengths(800.0, 100.0) }, [child])?
+    let root = taffy.new_with_children(Style.default(), [parent])?
+
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child)?.size == Size { width: 800.0, height: 100.0 }
+
+    taffy.set_style(root, Style { display: .None })?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child)?.size == SIZE_ZERO
+
+    taffy.set_style(root, Style.default())?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(parent)?.size == Size { width: 800.0, height: 100.0 }
+    assert taffy.layout(child)?.size == Size { width: 800.0, height: 100.0 }
+}
+
+test "hw/relayout: toggle_flex_child_display_none" {
+    let hidden_style = Style { display: .None, size: Size.from_lengths(100.0, 100.0) }
+    let flex_style = Style { display: .Flex, size: Size.from_lengths(100.0, 100.0) }
+
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf(hidden_style.clone())
+    let root = taffy.new_with_children(flex_style.clone(), [node])?
+
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(node)?.location == POINT_ZERO
+    assert taffy.layout(node)?.size == SIZE_ZERO
+
+    taffy.set_style(node, move flex_style)?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(node)?.location == POINT_ZERO
+    assert taffy.layout(node)?.size == Size { width: 100.0, height: 100.0 }
+
+    taffy.set_style(node, move hidden_style)?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(node)?.location == POINT_ZERO
+    assert taffy.layout(node)?.size == SIZE_ZERO
+}
+
+test "hw/relayout: toggle_flex_container_display_none" {
+    let hidden_style = Style { display: .None, size: Size.from_lengths(100.0, 100.0) }
+    let flex_style = Style { display: .Flex, size: Size.from_lengths(100.0, 100.0) }
+
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf(hidden_style.clone())
+    let root = taffy.new_with_children(hidden_style.clone(), [node])?
+
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(root)?.location == POINT_ZERO
+    assert taffy.layout(root)?.size == SIZE_ZERO
+
+    taffy.set_style(root, move flex_style)?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(root)?.location == POINT_ZERO
+    assert taffy.layout(root)?.size == Size { width: 100.0, height: 100.0 }
+
+    taffy.set_style(root, move hidden_style)?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(root)?.location == POINT_ZERO
+    assert taffy.layout(root)?.size == SIZE_ZERO
+}
+
+test "hw/relayout: toggle_grid_child_display_none" {
+    let hidden_style = Style { display: .None, size: Size.from_lengths(100.0, 100.0) }
+    let grid_style = Style { display: .Grid, size: Size.from_lengths(100.0, 100.0) }
+
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf(hidden_style.clone())
+    let root = taffy.new_with_children(grid_style.clone(), [node])?
+
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(node)?.location == POINT_ZERO
+    assert taffy.layout(node)?.size == SIZE_ZERO
+
+    taffy.set_style(node, move grid_style)?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(node)?.location == POINT_ZERO
+    assert taffy.layout(node)?.size == Size { width: 100.0, height: 100.0 }
+
+    taffy.set_style(node, move hidden_style)?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(node)?.location == POINT_ZERO
+    assert taffy.layout(node)?.size == SIZE_ZERO
+}
+
+test "hw/relayout: toggle_grid_container_display_none" {
+    let hidden_style = Style { display: .None, size: Size.from_lengths(100.0, 100.0) }
+    let grid_style = Style { display: .Grid, size: Size.from_lengths(100.0, 100.0) }
+
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf(hidden_style.clone())
+    let root = taffy.new_with_children(hidden_style.clone(), [node])?
+
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(root)?.location == POINT_ZERO
+    assert taffy.layout(root)?.size == SIZE_ZERO
+
+    taffy.set_style(root, move grid_style)?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(root)?.location == POINT_ZERO
+    assert taffy.layout(root)?.size == Size { width: 100.0, height: 100.0 }
+
+    taffy.set_style(root, move hidden_style)?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(root)?.location == POINT_ZERO
+    assert taffy.layout(root)?.size == SIZE_ZERO
+}
+
+test "hw/relayout: relayout_is_stable_with_rounding" {
+    let taffy = hw_new_test_tree()
+    taffy.enable_rounding()
+
+    let inner = taffy.new_leaf(Style {
+        min_size: Size { width: LengthPercentageAuto.length(300.0), height: LengthPercentageAuto.auto() }
+    })
+    let wrapper = taffy.new_with_children(
+        Style {
+            size: Size { width: Dimension.length(150.0), height: Dimension.auto() }
+            justify_content: ALIGN_CONTENT_END
+        },
+        [inner],
+    )?
+    let outer = taffy.new_with_children(
+        Style {
+            size: Size { width: Dimension.percent(1.0), height: Dimension.auto() }
+            position: .Relative
+            inset: Rect { left: LengthPercentageAuto.length(1.5), ..Rect.auto_lpa() }
+        },
+        [wrapper],
+    )?
+    let root = taffy.new_with_children(Style { size: Size.from_lengths(1920.0, 1080.0) }, [outer])?
+
+    taffy.compute_layout(root, Size.max_content_avail())?
+    let _ = taffy.print_tree_to_str(root)
+
+    let initial_root_layout = taffy.layout(root)?
+    assert initial_root_layout.location == Point { x: 0.0, y: 0.0 }
+    assert initial_root_layout.size == Size { width: 1920.0, height: 1080.0 }
+
+    let initial_outer_layout = taffy.layout(outer)?
+    assert initial_outer_layout.location == Point { x: 2.0, y: 0.0 }
+    assert initial_outer_layout.size == Size { width: 1920.0, height: 1080.0 }
+
+    let initial_wrapper_layout = taffy.layout(wrapper)?
+    assert initial_wrapper_layout.location == Point { x: 0.0, y: 0.0 }
+    assert initial_wrapper_layout.size == Size { width: 150.0, height: 1080.0 }
+
+    let initial_inner_layout = taffy.layout(inner)?
+    assert initial_inner_layout.location == Point { x: -150.0, y: 0.0 }
+    assert initial_inner_layout.size == Size { width: 300.0, height: 1080.0 }
+
+    for _ in 0..5 {
+        taffy.mark_dirty(root)?
+        taffy.compute_layout(root, Size.max_content_avail())?
+        let _ = taffy.print_tree_to_str(root)
+
+        let rl = taffy.layout(root)?
+        assert rl.location == initial_root_layout.location
+        assert rl.size == initial_root_layout.size
+
+        let ol = taffy.layout(outer)?
+        assert ol.location == initial_outer_layout.location
+        assert ol.size == initial_outer_layout.size
+
+        let wl = taffy.layout(wrapper)?
+        assert wl.location == initial_wrapper_layout.location
+        assert wl.size == initial_wrapper_layout.size
+
+        let il = taffy.layout(inner)?
+        assert il.location == initial_inner_layout.location
+        assert il.size == initial_inner_layout.size
+    }
+}
+
+priv fn hw_collect_unrounded(tree: TaffyTree<TestNodeContext>, ids: [NodeId]) -> Vec<Layout> {
+    let out: Vec<Layout> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        out.push(tree.unrounded_layout(ids[i]))
+    }
+    out
+}
+
+priv fn hw_relayout_and_fresh(
+    move before: Style,
+    move after: Style,
+    build: (mut TaffyTree<TestNodeContext>, move Style) -> Vec<NodeId> fails E,
+) -> (Vec<Layout>, Vec<Layout>) fails { TaffyError, E } {
+    let tree = hw_new_test_tree()
+    let ids = build(mut tree, move before)?
+    let root = ids[ids.len() - 1]
+    tree.compute_layout(root, Size.max_content_avail())?
+    tree.set_style(ids[0], after.clone())?
+    tree.compute_layout(root, Size.max_content_avail())?
+
+    let fresh = hw_new_test_tree()
+    let fresh_ids = build(mut fresh, move after)?
+    let fresh_root = fresh_ids[fresh_ids.len() - 1]
+    fresh.compute_layout(fresh_root, Size.max_content_avail())?
+
+    (hw_collect_unrounded(tree, ids.view_of()), hw_collect_unrounded(fresh, fresh_ids.view_of()))
+}
+
+priv fn hw_relayout_block_parent_as(move container: Style) fails { TaffyError } {
+    let sz = Size.from_lengths(100.0, 200.0)
+    let block = Style { display: .Block, size: sz }
+    let target = Style { size: sz, ..container }
+    let (relaid, fresh) = hw_relayout_and_fresh(move block, move target) { mut tree, move root_style =>
+        let inner = tree.new_leaf(Style {
+            display: .Block
+            size: Size { width: Dimension.auto(), height: Dimension.length(10.0) }
+            margin: Rect { top: LengthPercentageAuto.length(20.0), ..Rect.zero_lpa() }
+        })
+        let middle = tree.new_with_children(
+            Style { display: .Block, size: Size { width: Dimension.auto(), height: Dimension.length(50.0) } },
+            [inner],
+        )?
+        let root = tree.new_with_children(move root_style, [middle])?
+        [root, middle, inner, root]
+    }?
+    assert fresh[1].location.y == 0.0
+    assert fresh[2].location.y == 20.0
+    assert relaid == fresh
+}
+
+test "hw/relayout: block_child_does_not_keep_collapsed_margin_as_flex_item" {
+    hw_relayout_block_parent_as(Style { display: .Flex, flex_direction: .Column })?
+}
+
+test "hw/relayout: block_child_does_not_keep_collapsed_margin_as_grid_item" {
+    hw_relayout_block_parent_as(Style { display: .Grid })?
+}
+
+test "hw/relayout: flex_base_size_is_not_answered_by_an_inherent_size_measurement" {
+    let before = Style { display: .Grid, size: Size { width: Dimension.length(100.0), height: Dimension.auto() } }
+    let after = Style { display: .Flex, size: Size { width: Dimension.length(100.0), height: Dimension.auto() } }
+    let (relaid, fresh) = hw_relayout_and_fresh(move before, move after) { mut tree, move root_style =>
+        let first = tree.new_leaf(Style {
+            display: .Grid
+            flex_grow: 1.0
+            size: Size { width: Dimension.auto(), height: Dimension.length(20.0) }
+            min_size: Size { width: LengthPercentageAuto.length(40.0), height: LengthPercentageAuto.auto() }
+        })
+        let second = tree.new_leaf(Style {
+            display: .Block
+            flex_grow: 1.0
+            size: Size { width: Dimension.auto(), height: Dimension.length(20.0) }
+        })
+        let root = tree.new_with_children(move root_style, [first, second])?
+        [root, first, second, root]
+    }?
+    assert fresh[1].size.width == 50.0
+    assert fresh[2].size.width == 50.0
+    assert relaid == fresh
+}
+
+test "hw/relayout: a_percentage_height_is_not_reused_after_its_containing_block_loses_its_height" {
+    let before = Style { display: .Block, size: Size.from_lengths(78.0, 62.0) }
+    let after = Style { display: .Block, size: Size { width: Dimension.length(78.0), height: Dimension.auto() } }
+    let (incremental, fresh) = hw_relayout_and_fresh(move before, move after) { mut tree, move middle_style =>
+        let leaf = tree.new_leaf(Style {
+            display: .Block
+            size: Size { width: Dimension.auto(), height: Dimension.length(19.0) }
+        })
+        let item = tree.new_with_children(
+            Style {
+                display: .Flex
+                size: Size { width: Dimension.length(31.0), height: Dimension.percent(0.86) }
+            },
+            [leaf],
+        )?
+        let middle = tree.new_with_children(move middle_style, [item])?
+        let root = tree.new_with_children(
+            Style {
+                display: .Flex
+                flex_direction: .Column
+                size: Size { width: Dimension.length(78.0), height: Dimension.auto() }
+            },
+            [middle],
+        )?
+        [middle, item, leaf, root]
+    }?
+    assert fresh[1].size.height == 19.0
+    assert incremental == fresh
+}
+
+// ===========================================================================
+// 5. scrollable_overflow.rs (17 tests)
+// ===========================================================================
+
+priv const HW_OVF_CONTAINER: f32 = 200.0
+priv const HW_OVF_CHILD: f32 = 50.0
+
+test "hw/scrollable_overflow: block_end_margins_do_not_extend_scrollable_overflow" {
+    let dirs: [Direction; 2] = [.Ltr, .Rtl]
+    let margins: [f32; 3] = [-100.0, 0.0, 150.0]
+    let paddings: [f32; 2] = [0.0, 8.0]
+    for di in 0..2 {
+        for mi in 0..3 {
+            for pi in 0..2 {
+                let direction = dirs[di]
+                let bottom_margin = margins[mi]
+                let padding = paddings[pi]
+                let tree = hw_new_test_tree()
+                let child = tree.new_leaf(Style {
+                    size: Size.from_lengths(50.0, 50.0)
+                    margin: Rect {
+                        top: LengthPercentageAuto.length(150.0)
+                        bottom: LengthPercentageAuto.length(bottom_margin)
+                        ..Rect.zero_lpa()
+                    }
+                })
+                let node = tree.new_with_children(
+                    Style {
+                        display: .Block
+                        direction
+                        size: Size.from_lengths(200.0, 200.0)
+                        padding: Rect { bottom: LengthPercentage.length(padding), ..Rect.zero_lp() }
+                        overflow: Point { x: .Scroll, y: .Scroll }
+                    },
+                    [child],
+                )?
+                tree.compute_layout(node, Size.max_content_avail())?
+                let layout = tree.layout(node)?
+                let expected_end = 200.0 + (if bottom_margin < 0.0 { 0.0 } else { padding })
+                assert layout.scrollable_overflow_rect.bottom() == expected_end
+            }
+        }
+    }
+}
+
+test "hw/scrollable_overflow: negative_margins_do_not_add_padding_to_overflow_edges" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    let dirs: [Direction; 2] = [.Ltr, .Rtl]
+    let fdirs: [FlexDirection; 3] = [.Row, .RowReverse, .ColumnReverse]
+    for di in 0..3 {
+        for diri in 0..2 {
+            for fi in 0..3 {
+                let display = displays[di]
+                let direction = dirs[diri]
+                let flex_direction = fdirs[fi]
+                let tree = hw_new_test_tree()
+                let child = tree.new_leaf(Style {
+                    size: Size.from_lengths(300.0, 300.0)
+                    margin: Rect.length_lpa(-100.0)
+                })
+                let node = tree.new_with_children(
+                    Style {
+                        display
+                        direction
+                        flex_direction
+                        box_sizing: .ContentBox
+                        size: Size.from_lengths(80.0, 80.0)
+                        padding: Rect {
+                            left: LengthPercentage.length(16.0)
+                            right: LengthPercentage.length(4.0)
+                            top: LengthPercentage.length(1.0)
+                            bottom: LengthPercentage.length(8.0)
+                        }
+                        border: Rect {
+                            left: LengthPercentage.length(4.0)
+                            right: LengthPercentage.length(50.0)
+                            top: LengthPercentage.length(1.0)
+                            bottom: LengthPercentage.length(40.0)
+                        }
+                        overflow: Point { x: .Hidden, y: .Hidden }
+                    },
+                    [child],
+                )?
+                tree.compute_layout(node, Size.max_content_avail())?
+                let layout = tree.layout(node)?
+                let is_flex = display is .Flex
+                let reversed_x = (direction is .Rtl) != (is_flex && (flex_direction is .RowReverse))
+                let expected_width = (if reversed_x { 204.0 } else { 216.0 })
+                    - (if is_flex && !(flex_direction is .ColumnReverse) { 20.0 } else { 0.0 })
+                let expected_height = if is_flex && (flex_direction is .ColumnReverse) { 188.0 } else { 201.0 }
+                assert 100.0 + layout.scroll_width() == expected_width
+                assert 89.0 + layout.scroll_height() == expected_height
+            }
+        }
+    }
+}
+
+priv fn hw_container_with_absolute_child(
+    display: Display,
+    overflow: Overflow,
+    direction: Direction,
+    inset_left: Option<f32>,
+    inset_right: Option<f32>,
+) -> Layout fails { TaffyError } {
+    let tree = hw_new_test_tree()
+    let left_lpa: LengthPercentageAuto = match inset_left {
+        .Some(v) => LengthPercentageAuto.length(v)
+        .None => LengthPercentageAuto.auto()
+    }
+    let right_lpa: LengthPercentageAuto = match inset_right {
+        .Some(v) => LengthPercentageAuto.length(v)
+        .None => LengthPercentageAuto.auto()
+    }
+    let child = tree.new_leaf(Style {
+        position: .Absolute
+        inset: Rect {
+            left: left_lpa
+            right: right_lpa
+            top: LengthPercentageAuto.length(0.0)
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(HW_OVF_CHILD, HW_OVF_CHILD)
+    })
+    let node = tree.new_with_children(
+        Style {
+            display
+            direction
+            position: .Relative
+            size: Size.from_lengths(HW_OVF_CONTAINER, HW_OVF_CONTAINER)
+            overflow: Point { x: overflow, y: overflow }
+        },
+        [child],
+    )?
+    tree.compute_layout(node, Size.max_content_avail())?
+    tree.layout(node)?
+}
+
+test "hw/scrollable_overflow: wholly_unreachable_boxes_are_excluded_for_scroll_containers" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let layout = hw_container_with_absolute_child(displays[di], .Scroll, .Ltr, .Some(-100.0), .None)?
+        assert layout.scrollable_overflow_rect.rect() == RECT_ZERO
+        assert layout.scroll_width() == 0.0
+    }
+}
+
+test "hw/scrollable_overflow: wholly_unreachable_boxes_contribute_to_non_scroll_containers" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let layout = hw_container_with_absolute_child(displays[di], .Visible, .Ltr, .Some(-100.0), .None)?
+        assert layout.scrollable_overflow_rect.left() == -100.0
+    }
+}
+
+test "hw/scrollable_overflow: partially_unreachable_boxes_are_clipped_at_the_normal_origin" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let layout = hw_container_with_absolute_child(displays[di], .Scroll, .Ltr, .Some(-25.0), .None)?
+        assert layout.scrollable_overflow_rect.left() == 0.0
+        assert layout.scrollable_overflow_rect.right() == 25.0
+        assert layout.scroll_width() == 0.0
+    }
+}
+
+test "hw/scrollable_overflow: end_side_overflow_is_captured_and_scrollable" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let layout = hw_container_with_absolute_child(displays[di], .Scroll, .Ltr, .Some(HW_OVF_CONTAINER), .None)?
+        assert layout.scrollable_overflow_rect.right() == HW_OVF_CONTAINER + HW_OVF_CHILD
+        assert layout.scroll_width() == HW_OVF_CHILD
+    }
+}
+
+test "hw/scrollable_overflow: absolute_only_containers_include_scroll_container_end_padding" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let tree = hw_new_test_tree()
+        let abs = tree.new_leaf(Style {
+            position: .Absolute
+            inset: Rect {
+                left: LengthPercentageAuto.length(0.0)
+                right: LengthPercentageAuto.auto()
+                top: LengthPercentageAuto.length(0.0)
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(5.0, 5.0)
+        })
+        let node = tree.new_with_children(
+            Style {
+                display: displays[di]
+                position: .Relative
+                overflow: Point { x: .Scroll, y: .Scroll }
+                padding: Rect {
+                    left: LengthPercentage.length(0.0)
+                    right: LengthPercentage.length(20.0)
+                    top: LengthPercentage.length(0.0)
+                    bottom: LengthPercentage.length(30.0)
+                }
+                size: Size.from_lengths(HW_OVF_CONTAINER, HW_OVF_CONTAINER)
+            },
+            [abs],
+        )?
+        tree.compute_layout(node, Size.max_content_avail())?
+        let layout = tree.layout(node)?
+        assert layout.scrollable_overflow_rect.right() == 20.0
+        assert layout.scrollable_overflow_rect.bottom() == 30.0
+    }
+}
+
+priv fn hw_nested_overflow_layout(display: Display, child_overflow: Point<Overflow>) -> Layout fails { TaffyError } {
+    let tree = hw_new_test_tree()
+    let grandchild = tree.new_leaf(Style {
+        position: .Absolute
+        inset: Rect {
+            left: LengthPercentageAuto.length(0.0)
+            right: LengthPercentageAuto.auto()
+            top: LengthPercentageAuto.length(HW_OVF_CONTAINER)
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(HW_OVF_CHILD, HW_OVF_CHILD)
+    })
+    let child = tree.new_with_children(
+        Style {
+            display
+            position: .Relative
+            size: Size.from_lengths(HW_OVF_CONTAINER, HW_OVF_CONTAINER)
+            overflow: child_overflow
+        },
+        [grandchild],
+    )?
+    let node = tree.new_with_children(
+        Style { display, size: Size.from_lengths(HW_OVF_CONTAINER, HW_OVF_CONTAINER) },
+        [child],
+    )?
+    tree.compute_layout(node, Size.max_content_avail())?
+    tree.layout(node)?
+}
+
+test "hw/scrollable_overflow: scroll_container_in_one_axis_clips_both_axes" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let layout = hw_nested_overflow_layout(displays[di], Point { x: .Hidden, y: .Visible })?
+        assert layout.scrollable_overflow_rect.bottom() == HW_OVF_CONTAINER
+    }
+}
+
+test "hw/scrollable_overflow: clip_in_one_axis_does_not_clip_the_other" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let layout = hw_nested_overflow_layout(displays[di], Point { x: .Clip, y: .Visible })?
+        assert layout.scrollable_overflow_rect.bottom() == HW_OVF_CONTAINER + HW_OVF_CHILD
+    }
+}
+
+test "hw/scrollable_overflow: wholly_unreachable_boxes_are_excluded_for_rtl_scroll_containers" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let layout = hw_container_with_absolute_child(displays[di], .Scroll, .Rtl, .None, .Some(-100.0))?
+        assert layout.scrollable_overflow_rect.left() == 0.0
+        assert layout.scrollable_overflow_rect.is_reversed() == Point { x: true, y: false }
+        assert layout.scroll_width() == 0.0
+    }
+}
+
+test "hw/scrollable_overflow: end_side_overflow_is_captured_for_rtl_scroll_containers" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let layout = hw_container_with_absolute_child(displays[di], .Scroll, .Rtl, .Some(-HW_OVF_CHILD), .None)?
+        assert layout.scrollable_overflow_rect.left() == -HW_OVF_CHILD
+        assert layout.scroll_width() == HW_OVF_CHILD
+    }
+}
+
+priv fn hw_flex_overflow_layout(
+    direction: Direction,
+    flex_direction: FlexDirection,
+    wrap: FlexWrap,
+    absolute: bool,
+) -> Layout fails { TaffyError } {
+    let tree = hw_new_test_tree()
+    let child = tree.new_leaf(Style {
+        position: if absolute { .Absolute } else { .Relative }
+        flex_shrink: 0.0
+        size: Size.from_lengths(300.0, 300.0)
+    })
+    let node = tree.new_with_children(
+        Style {
+            display: .Flex
+            direction
+            flex_direction
+            flex_wrap: wrap
+            position: .Relative
+            overflow: Point { x: .Scroll, y: .Scroll }
+            size: Size.from_lengths(HW_OVF_CONTAINER, HW_OVF_CONTAINER)
+        },
+        [child],
+    )?
+    tree.compute_layout(node, Size.max_content_avail())?
+    tree.layout(node)?
+}
+
+test "hw/scrollable_overflow: flex_reversed_origins_include_negative_overflow" {
+    let dirs: [Direction; 2] = [.Ltr, .Rtl]
+    let fdirs: [FlexDirection; 4] = [.Row, .RowReverse, .Column, .ColumnReverse]
+    let wraps: [FlexWrap; 2] = [.NoWrap, .WrapReverse]
+    let bools: [bool; 2] = [false, true]
+    for di in 0..2 {
+        for fi in 0..4 {
+            for wi in 0..2 {
+                for ai in 0..2 {
+                    let direction = dirs[di]
+                    let flex_direction = fdirs[fi]
+                    let wrap = wraps[wi]
+                    let absolute = bools[ai]
+                    let layout = hw_flex_overflow_layout(direction, flex_direction, wrap, absolute)?
+                    let main_reversed = flex_direction is .RowReverse | .ColumnReverse
+                    let (x, y) = if flex_direction is .Row | .RowReverse {
+                        (main_reversed, wrap is .WrapReverse)
+                    } else {
+                        (wrap is .WrapReverse, main_reversed)
+                    }
+                    let reversed = Point { x: x != direction.is_rtl(), y }
+                    assert layout.scrollable_overflow_rect.is_reversed() == reversed
+                    let overflow = layout.scrollable_overflow_rect
+                    assert overflow.left() == (if reversed.x { -100.0 } else { 0.0 })
+                    assert overflow.top() == (if reversed.y { -100.0 } else { 0.0 })
+                    assert layout.scroll_width() == 100.0
+                    assert layout.scroll_height() == 100.0
+                }
+            }
+        }
+    }
+}
+
+test "hw/scrollable_overflow: wrap_reverse_lines_overflow_above_the_scrollport" {
+    let dirs: [Direction; 2] = [.Ltr, .Rtl]
+    for di in 0..2 {
+        let direction = dirs[di]
+        let tree = hw_new_test_tree()
+        let children: Vec<NodeId> = []
+        for _ in 0..3 {
+            children.push(tree.new_leaf(Style { flex_shrink: 0.0, size: Size.from_lengths(100.0, 100.0) }))
+        }
+        let node = tree.new_with_children(
+            Style {
+                display: .Flex
+                direction
+                flex_wrap: .WrapReverse
+                size: Size.from_lengths(200.0, 100.0)
+                overflow: Point { x: .Scroll, y: .Scroll }
+            },
+            children.view_of(),
+        )?
+        tree.compute_layout(node, Size.max_content_avail())?
+        let layout = tree.layout(node)?
+        assert tree.layout(children[2])?.location.y == -100.0
+        assert layout.scrollable_overflow_rect.top() == -100.0
+        assert layout.scrollable_overflow_rect.is_reversed() == Point { x: direction.is_rtl(), y: true }
+        assert layout.scroll_height() == 100.0
+    }
+}
+
+test "hw/scrollable_overflow: empty_scroll_ranges_and_visible_container_origins" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    let overflows: [Overflow; 2] = [.Visible, .Scroll]
+    for di in 0..3 {
+        for oi in 0..2 {
+            let overflow = overflows[oi]
+            let tree = hw_new_test_tree()
+            let node = tree.new_leaf(Style {
+                display: displays[di]
+                direction: .Rtl
+                flex_direction: .ColumnReverse
+                flex_wrap: .WrapReverse
+                size: Size.from_lengths(HW_OVF_CONTAINER, HW_OVF_CONTAINER)
+                overflow: Point { x: overflow, y: overflow }
+            })
+            tree.compute_layout(node, Size.max_content_avail())?
+            let layout = tree.layout(node)?
+            if overflow is .Visible {
+                assert layout.scrollable_overflow_rect.is_reversed() == Point { x: false, y: false }
+            }
+            assert layout.scroll_width() == 0.0
+            assert layout.scroll_height() == 0.0
+        }
+    }
+}
+
+test "hw/scrollable_overflow: negative_overflow_is_preserved_for_visible_flex_containers" {
+    let tree = hw_new_test_tree()
+    let child = tree.new_leaf(Style { flex_shrink: 0.0, size: Size.from_lengths(300.0, 300.0) })
+    let node = tree.new_with_children(
+        Style {
+            display: .Flex
+            flex_direction: .ColumnReverse
+            flex_wrap: .WrapReverse
+            size: Size.from_lengths(HW_OVF_CONTAINER, HW_OVF_CONTAINER)
+        },
+        [child],
+    )?
+    tree.compute_layout(node, Size.max_content_avail())?
+    let overflow = tree.layout(node)?.scrollable_overflow_rect
+    assert overflow.is_reversed() == Point { x: false, y: false }
+    assert overflow.left() == -100.0
+    assert overflow.top() == -100.0
+}
+
+test "hw/scrollable_overflow: reversed_flex_origins_clip_unreachable_absolute_overflow" {
+    let fdirs: [FlexDirection; 2] = [.RowReverse, .ColumnReverse]
+    let offsets: [f32; 4] = [-100.0, -25.0, 175.0, 200.0]
+    for fi in 0..2 {
+        for oi in 0..4 {
+            let flex_direction = fdirs[fi]
+            let offset = offsets[oi]
+            let row = flex_direction is .RowReverse
+            let tree = hw_new_test_tree()
+            let child = tree.new_leaf(Style {
+                position: .Absolute
+                inset: Rect {
+                    left: LengthPercentageAuto.length(if row { offset } else { 0.0 })
+                    top: LengthPercentageAuto.length(if row { 0.0 } else { offset })
+                    right: LengthPercentageAuto.auto()
+                    bottom: LengthPercentageAuto.auto()
+                }
+                size: Size.from_lengths(HW_OVF_CHILD, HW_OVF_CHILD)
+            })
+            let node = tree.new_with_children(
+                Style {
+                    display: .Flex
+                    flex_direction
+                    position: .Relative
+                    size: Size.from_lengths(HW_OVF_CONTAINER, HW_OVF_CONTAINER)
+                    overflow: Point { x: .Scroll, y: .Scroll }
+                },
+                [child],
+            )?
+            tree.compute_layout(node, Size.max_content_avail())?
+            let layout = tree.layout(node)?
+            let overflow = layout.scrollable_overflow_rect
+            assert overflow.right() <= HW_OVF_CONTAINER && overflow.bottom() <= HW_OVF_CONTAINER
+            let actual_scroll = if row { layout.scroll_width() } else { layout.scroll_height() }
+            assert actual_scroll == f32_max(-offset, 0.0)
+        }
+    }
+}
+
+test "hw/scrollable_overflow: reversed_flex_scroll_ranges_include_padding_and_exclude_borders" {
+    let dirs: [Direction; 2] = [.Ltr, .Rtl]
+    let fdirs: [FlexDirection; 4] = [.Row, .RowReverse, .Column, .ColumnReverse]
+    let wraps: [FlexWrap; 2] = [.NoWrap, .WrapReverse]
+    for di in 0..2 {
+        for fi in 0..4 {
+            for wi in 0..2 {
+                let tree = hw_new_test_tree()
+                let child = tree.new_leaf(Style { flex_shrink: 0.0, size: Size.from_lengths(300.0, 300.0) })
+                let node = tree.new_with_children(
+                    Style {
+                        display: .Flex
+                        direction: dirs[di]
+                        flex_direction: fdirs[fi]
+                        flex_wrap: wraps[wi]
+                        size: Size.from_lengths(HW_OVF_CONTAINER, HW_OVF_CONTAINER)
+                        border: Rect.length_lp(20.0)
+                        padding: Rect {
+                            left: LengthPercentage.length(10.0)
+                            right: LengthPercentage.length(20.0)
+                            top: LengthPercentage.length(30.0)
+                            bottom: LengthPercentage.length(40.0)
+                        }
+                        overflow: Point { x: .Scroll, y: .Scroll }
+                    },
+                    [child],
+                )?
+                tree.compute_layout(node, Size.max_content_avail())?
+                let layout = tree.layout(node)?
+                assert layout.scroll_width() == 170.0
+                assert layout.scroll_height() == 210.0
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// 6. scroll_size.rs (10 tests)
+// ===========================================================================
+
+priv const HW_SS_CONTENT: f32 = 1000.0
+priv const HW_SS_CONTAINER: f32 = 200.0
+priv const HW_SS_BORDER: f32 = 20.0
+priv const HW_SS_PADDING: f32 = 20.0
+
+priv fn hw_ss_edge(top: f32, bottom: f32) -> Rect<LengthPercentage> {
+    Rect {
+        left: LengthPercentage.length(0.0)
+        right: LengthPercentage.length(0.0)
+        top: LengthPercentage.length(top)
+        bottom: LengthPercentage.length(bottom)
+    }
+}
+
+priv fn hw_ss_scroller_with_padding(
+    display: Display,
+    border: Rect<LengthPercentage>,
+    padding: Rect<LengthPercentage>,
+) -> Layout fails { TaffyError } {
+    let tree = hw_new_test_tree()
+    let child = tree.new_leaf(Style { size: Size.from_lengths(100.0, HW_SS_CONTENT) })
+    let node = tree.new_with_children(
+        Style {
+            display
+            box_sizing: .BorderBox
+            size: Size.from_lengths(300.0, HW_SS_CONTAINER)
+            border
+            padding
+            overflow: Point { x: .Scroll, y: .Scroll }
+        },
+        [child],
+    )?
+    tree.compute_layout(node, Size.max_content_avail())?
+    tree.layout(node)?
+}
+
+priv fn hw_ss_scroller(display: Display, border: Rect<LengthPercentage>) -> Layout fails { TaffyError } {
+    hw_ss_scroller_with_padding(display, border, hw_ss_edge(0.0, 0.0))?
+}
+
+priv fn hw_ss_measured_leaf(overflow: Overflow, padding: Rect<LengthPercentage>) -> Layout fails { TaffyError } {
+    let tree = hw_new_test_tree()
+    let node = tree.new_leaf_with_context(
+        Style {
+            box_sizing: .BorderBox
+            size: Size.from_lengths(300.0, HW_SS_CONTAINER)
+            padding
+            overflow: Point { x: overflow, y: overflow }
+        },
+        TestNodeContext.fixed(100.0, HW_SS_CONTENT),
+    )
+    tree.compute_layout_with_measure(node, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    tree.layout(node)?
+}
+
+test "hw/scroll_size: scroll_height_does_not_depend_on_which_edge_the_border_is_on" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let top = hw_ss_scroller(displays[di], hw_ss_edge(HW_SS_BORDER, 0.0))?
+        let bottom = hw_ss_scroller(displays[di], hw_ss_edge(0.0, HW_SS_BORDER))?
+        assert top.scroll_height() == bottom.scroll_height()
+    }
+}
+
+test "hw/scroll_size: scroll_height_is_the_content_beyond_the_padding_box" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    let tops: [f32; 4] = [HW_SS_BORDER, 0.0, HW_SS_BORDER, 0.0]
+    let bottoms: [f32; 4] = [0.0, HW_SS_BORDER, HW_SS_BORDER, 0.0]
+    for di in 0..3 {
+        for ei in 0..4 {
+            let top = tops[ei]
+            let bottom = bottoms[ei]
+            let layout = hw_ss_scroller(displays[di], hw_ss_edge(top, bottom))?
+            let padding_box = HW_SS_CONTAINER - top - bottom
+            assert layout.scroll_height() == HW_SS_CONTENT - padding_box
+        }
+    }
+}
+
+test "hw/scroll_size: scrollable_overflow_excludes_the_containers_own_border" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    let tops: [f32; 4] = [HW_SS_BORDER, 0.0, HW_SS_BORDER, 0.0]
+    let bottoms: [f32; 4] = [0.0, HW_SS_BORDER, HW_SS_BORDER, 0.0]
+    for di in 0..3 {
+        for ei in 0..4 {
+            let layout = hw_ss_scroller(displays[di], hw_ss_edge(tops[ei], bottoms[ei]))?
+            assert layout.scrollable_overflow_rect.bottom() == HW_SS_CONTENT
+        }
+    }
+}
+
+test "hw/scroll_size: scrollable_overflow_includes_the_containers_own_padding" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    let tops: [f32; 4] = [HW_SS_PADDING, 0.0, HW_SS_PADDING, 0.0]
+    let bottoms: [f32; 4] = [0.0, HW_SS_PADDING, HW_SS_PADDING, 0.0]
+    for di in 0..3 {
+        for ei in 0..4 {
+            let top = tops[ei]
+            let bottom = bottoms[ei]
+            let layout = hw_ss_scroller_with_padding(displays[di], hw_ss_edge(0.0, 0.0), hw_ss_edge(top, bottom))?
+            assert layout.scrollable_overflow_rect.bottom() == HW_SS_CONTENT + top + bottom
+        }
+    }
+}
+
+test "hw/scroll_size: scrollable_overflow_excludes_the_own_padding_of_a_non_scroll_container" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    let tops: [f32; 4] = [HW_SS_PADDING, 0.0, HW_SS_PADDING, 0.0]
+    let bottoms: [f32; 4] = [0.0, HW_SS_PADDING, HW_SS_PADDING, 0.0]
+    for di in 0..3 {
+        for ei in 0..4 {
+            let top = tops[ei]
+            let bottom = bottoms[ei]
+            let tree = hw_new_test_tree()
+            let child = tree.new_leaf(Style { size: Size.from_lengths(100.0, HW_SS_CONTENT) })
+            let node = tree.new_with_children(
+                Style {
+                    display: displays[di]
+                    box_sizing: .BorderBox
+                    size: Size.from_lengths(300.0, HW_SS_CONTAINER)
+                    padding: hw_ss_edge(top, bottom)
+                },
+                [child],
+            )?
+            tree.compute_layout(node, Size.max_content_avail())?
+            let layout = tree.layout(node)?
+            assert layout.scrollable_overflow_rect.bottom() == top + HW_SS_CONTENT
+        }
+    }
+}
+
+test "hw/scroll_size: leaf_content_size_includes_the_containers_own_padding" {
+    let tops: [f32; 4] = [HW_SS_PADDING, 0.0, HW_SS_PADDING, 0.0]
+    let bottoms: [f32; 4] = [0.0, HW_SS_PADDING, HW_SS_PADDING, 0.0]
+    for ei in 0..4 {
+        let top = tops[ei]
+        let bottom = bottoms[ei]
+        let layout = hw_ss_measured_leaf(.Scroll, hw_ss_edge(top, bottom))?
+        assert layout.scrollable_overflow_rect.bottom() == top + HW_SS_CONTENT + bottom
+    }
+}
+
+test "hw/scroll_size: leaf_content_size_excludes_the_own_padding_of_a_non_scroll_container" {
+    let tops: [f32; 4] = [HW_SS_PADDING, 0.0, HW_SS_PADDING, 0.0]
+    let bottoms: [f32; 4] = [0.0, HW_SS_PADDING, HW_SS_PADDING, 0.0]
+    for ei in 0..4 {
+        let top = tops[ei]
+        let bottom = bottoms[ei]
+        let layout = hw_ss_measured_leaf(.Visible, hw_ss_edge(top, bottom))?
+        assert layout.scrollable_overflow_rect.bottom() == top + HW_SS_CONTENT
+    }
+}
+
+test "hw/scroll_size: scroll_height_accounts_for_the_containers_own_padding" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    let tops: [f32; 4] = [HW_SS_PADDING, 0.0, HW_SS_PADDING, 0.0]
+    let bottoms: [f32; 4] = [0.0, HW_SS_PADDING, HW_SS_PADDING, 0.0]
+    for di in 0..3 {
+        for ei in 0..4 {
+            let top = tops[ei]
+            let bottom = bottoms[ei]
+            let layout = hw_ss_scroller_with_padding(displays[di], hw_ss_edge(0.0, 0.0), hw_ss_edge(top, bottom))?
+            let expected = (top + HW_SS_CONTENT + bottom) - HW_SS_CONTAINER
+            assert layout.scroll_height() == expected
+        }
+    }
+}
+
+test "hw/scroll_size: grid_scrollable_overflow_includes_item_positions_in_overflowing_tracks" {
+    let tree = hw_new_test_tree()
+    let c1 = tree.new_leaf(Style { size: Size.from_lengths(100.0, 500.0) })
+    let c2 = tree.new_leaf(Style { size: Size.from_lengths(100.0, 500.0) })
+    let node = tree.new_with_children(
+        Style {
+            display: .Grid
+            size: Size.from_lengths(300.0, HW_SS_CONTAINER)
+            overflow: Point { x: .Scroll, y: .Scroll }
+        },
+        [c1, c2],
+    )?
+    tree.compute_layout(node, Size.max_content_avail())?
+    let layout = tree.layout(node)?
+    assert layout.scrollable_overflow_rect.bottom() == 1000.0
+    assert layout.scroll_height() == 1000.0 - HW_SS_CONTAINER
+}
+
+test "hw/scroll_size: scroll_height_agrees_with_borders_and_padding_combined" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    for di in 0..3 {
+        let layout = hw_ss_scroller_with_padding(
+            displays[di],
+            hw_ss_edge(HW_SS_BORDER, HW_SS_BORDER),
+            hw_ss_edge(HW_SS_PADDING, HW_SS_PADDING),
+        )?
+        let padding_box = HW_SS_CONTAINER - HW_SS_BORDER - HW_SS_BORDER
+        let expected = (HW_SS_PADDING + HW_SS_CONTENT + HW_SS_PADDING) - padding_box
+        assert layout.scroll_height() == expected
+    }
+}
+
+// ===========================================================================
+// 7. fit_content_calc.rs (6 tests)
+// ===========================================================================
+
+@derive(Copy, Eq)
+priv struct HwMinMaxLeaf {
+    pub min_width: f32
+    pub max_width: f32
+    pub height: f32
+}
+
+priv fn hw_min_max_measure(
+    inputs: LayoutInput,
+    _node_id: NodeId,
+    mut context: Option<HwMinMaxLeaf>,
+    style: Style,
+    calc_pool: CalcPool,
+) -> LayoutOutput {
+    let leaf = context ?? HwMinMaxLeaf { min_width: 0.0, max_width: 0.0, height: 0.0 }
+    compute_leaf_layout(
+        inputs,
+        style,
+        { h, b => calc_pool.eval(h, b) },
+        { known_dimensions, available_space =>
+            let width: f32 = known_dimensions.width ?? match available_space.width {
+                .Definite(w) => f32_clamp(w, leaf.min_width, leaf.max_width)
+                .MinContent => leaf.min_width
+                .MaxContent => leaf.max_width
+            }
+            Size { width, height: known_dimensions.height ?? leaf.height }
+        },
+    )
+}
+
+test "hw/fit_content_calc: block_margin" {
+    let tree: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+    tree.disable_rounding()
+    let calc_h = tree.add_calc_linear(100.0, 0.1)
+    let leaf = tree.new_leaf_with_context(Style.default(), HwMinMaxLeaf { min_width: 50.0, max_width: 50.0, height: 10.0 })
+    let child = tree.new_with_children(
+        Style {
+            display: .Block
+            margin: Rect { left: LengthPercentageAuto.calc(calc_h), ..Rect.zero_lpa() }
+        },
+        [leaf],
+    )?
+    let root = tree.new_with_children(Style { display: .Block }, [child])?
+    tree.compute_layout_with_measure(root, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_min_max_measure(inp, nid, mut ctx, st, pool)
+    }?
+    assert tree.layout(root)?.size.width == 150.0
+}
+
+test "hw/fit_content_calc: block_padding" {
+    let tree: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+    tree.disable_rounding()
+    let calc_h = tree.add_calc_linear(100.0, 0.1)
+    let leaf = tree.new_leaf_with_context(Style.default(), HwMinMaxLeaf { min_width: 50.0, max_width: 50.0, height: 10.0 })
+    let child = tree.new_with_children(
+        Style {
+            display: .Block
+            padding: Rect { left: LengthPercentage.calc(calc_h), ..Rect.zero_lp() }
+        },
+        [leaf],
+    )?
+    let root = tree.new_with_children(Style { display: .Block }, [child])?
+    tree.compute_layout_with_measure(root, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_min_max_measure(inp, nid, mut ctx, st, pool)
+    }?
+    assert tree.layout(root)?.size.width == 150.0
+}
+
+test "hw/fit_content_calc: flex_item_padding" {
+    let tree: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+    tree.disable_rounding()
+    let calc_h = tree.add_calc_linear(100.0, 0.1)
+    let leaf = tree.new_leaf_with_context(
+        Style { padding: Rect { left: LengthPercentage.calc(calc_h), ..Rect.zero_lp() } },
+        HwMinMaxLeaf { min_width: 50.0, max_width: 50.0, height: 10.0 },
+    )
+    let root = tree.new_with_children(Style { display: .Flex }, [leaf])?
+    tree.compute_layout_with_measure(root, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_min_max_measure(inp, nid, mut ctx, st, pool)
+    }?
+    assert tree.layout(root)?.size.width == 150.0
+}
+
+test "hw/fit_content_calc: grid_track_fit_content_calc_limit" {
+    let tree: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+    tree.disable_rounding()
+    let calc_h = tree.add_calc_linear(5.0, 0.1)
+    let leaf = tree.new_leaf_with_context(
+        Style { min_size: Size { width: LengthPercentageAuto.auto(), height: LengthPercentageAuto.length(0.0) } },
+        HwMinMaxLeaf { min_width: 0.0, max_width: 0.0, height: 400.0 },
+    )
+    let root = tree.new_with_children(
+        Style {
+            display: .Grid
+            size: Size.from_lengths(100.0, 300.0)
+            grid_template_rows: [GridTemplateComponent.fit_content(LengthPercentage.calc(calc_h))]
+        },
+        [leaf],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_min_max_measure(inp, nid, mut ctx, st, pool)
+    }?
+    assert tree.layout(leaf)?.size.height == 35.0
+}
+
+test "hw/fit_content_calc: block_item_fit_content_calc_width" {
+    let tree: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+    tree.disable_rounding()
+    let calc_h = tree.add_calc_linear(70.0, 0.1)
+    let limit = Dimension.fit_content_calc(calc_h)
+    let leaf = tree.new_leaf_with_context(
+        Style { size: Size { width: limit, height: Dimension.auto() } },
+        HwMinMaxLeaf { min_width: 50.0, max_width: 400.0, height: 10.0 },
+    )
+    let root = tree.new_with_children(
+        Style { display: .Block, size: Size { width: Dimension.length(300.0), height: Dimension.auto() } },
+        [leaf],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_min_max_measure(inp, nid, mut ctx, st, pool)
+    }?
+    assert tree.layout(leaf)?.size.width == 100.0
+}
+
+priv fn hw_layout_single_col_grid(
+    mut tree: TaffyTree<HwMinMaxLeaf>,
+    move column: GridTemplateComponent,
+    container_width: Dimension,
+    available_width: AvailableSpace,
+) -> (f32, f32) fails { TaffyError } {
+    tree.disable_rounding()
+    let leaf = tree.new_leaf_with_context(
+        Style.default(),
+        HwMinMaxLeaf { min_width: 50.0, max_width: 150.0, height: 10.0 },
+    )
+    let root = tree.new_with_children(
+        Style {
+            display: .Grid
+            size: Size { width: container_width, height: Dimension.length(40.0) }
+            grid_template_columns: [move column]
+        },
+        [leaf],
+    )?
+    tree.compute_layout_with_measure(root, Size { width: available_width, height: .MaxContent }) { inp, nid, mut ctx, st, pool =>
+        hw_min_max_measure(inp, nid, mut ctx, st, pool)
+    }?
+    (tree.layout(root)?.size.width, tree.layout(leaf)?.size.width)
+}
+
+test "hw/fit_content_calc: grid_track_fit_content_calc_matches_equivalent_length_and_percentage" {
+    // Definite container: calc(20% + 10px) of 200px == 50px
+    let t_calc: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+    let c1 = t_calc.add_calc_linear(10.0, 0.2)
+    let calc_result = hw_layout_single_col_grid(
+        mut t_calc,
+        GridTemplateComponent.fit_content(LengthPercentage.calc(c1)),
+        Dimension.length(200.0),
+        .MaxContent,
+    )?
+    let t_px: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+    let px_result = hw_layout_single_col_grid(
+        mut t_px,
+        GridTemplateComponent.fit_content(LengthPercentage.length(50.0)),
+        Dimension.length(200.0),
+        .MaxContent,
+    )?
+    assert calc_result == px_result
+    assert calc_result.1 == 50.0
+
+    // Indefinite (shrink-to-fit) container: calc(50% + 0px) == 50%
+    let avails: [AvailableSpace; 3] = [.Definite(200.0), .MaxContent, .MinContent]
+    for ai in 0..3 {
+        let aw = avails[ai]
+        let tc: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+        let ch = tc.add_calc_linear(0.0, 0.5)
+        let cr = hw_layout_single_col_grid(
+            mut tc,
+            GridTemplateComponent.fit_content(LengthPercentage.calc(ch)),
+            Dimension.auto(),
+            aw,
+        )?
+        let tp: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+        let pr = hw_layout_single_col_grid(
+            mut tp,
+            GridTemplateComponent.fit_content(LengthPercentage.percent(0.5)),
+            Dimension.auto(),
+            aw,
+        )?
+        assert cr == pr
+    }
+
+    // Percentage really is resolved against the container's width
+    let t_verify: TaffyTree<HwMinMaxLeaf> = TaffyTree.new()
+    let ch_v = t_verify.add_calc_linear(0.0, 0.5)
+    let (container_width, item_width) = hw_layout_single_col_grid(
+        mut t_verify,
+        GridTemplateComponent.fit_content(LengthPercentage.calc(ch_v)),
+        Dimension.auto(),
+        .MaxContent,
+    )?
+    assert container_width == 150.0
+    assert item_width == 75.0
+}

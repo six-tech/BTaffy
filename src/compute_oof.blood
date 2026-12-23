@@ -1,0 +1,732 @@
+namespace taffy
+
+// ---------------------------------------------------------------------------
+// Out-of-Flow static position resolution & positioning pass
+// Exact port of src/compute/oof.rs
+// ---------------------------------------------------------------------------
+
+/// Position a box of `size` within `container` aligned to the given physical edge.
+priv fn align_in_line(container: Line<f32>, size: f32, edge: AxisStaticEdge) -> f32 {
+    match edge {
+        .Start => container.start
+        .End => container.end - size
+        .Center => (container.start + container.end - size) / 2.0
+    }
+}
+
+/// Single-axis version of `resolve_static_offset`.
+priv fn resolve_static_offset_axis(sp: AxisStaticPosition, size: f32, margin: Line<f32>) -> f32 {
+    let margin_box_size = size + margin.start + margin.end
+    let overflows = (sp.align.safety is .Safe) && margin_box_size > sp.area.end - sp.area.start
+    let keyword = if overflows { sp.align.fallback } else { sp.align.keyword }
+    align_in_line(sp.area, margin_box_size, keyword) + margin.start
+}
+
+/// Resolve the final static offset of an out-of-flow box from its static position, given the
+/// box's final size and resolved margins.
+pub fn resolve_static_offset(
+    static_position: Point<AxisStaticPosition>,
+    final_size: Size<f32>,
+    resolved_margin: Rect<f32>,
+) -> Point<f32> {
+    Point {
+        x: resolve_static_offset_axis(
+            static_position.x,
+            final_size.width,
+            Line { start: resolved_margin.left, end: resolved_margin.right },
+        )
+        y: resolve_static_offset_axis(
+            static_position.y,
+            final_size.height,
+            Line { start: resolved_margin.top, end: resolved_margin.bottom },
+        )
+    }
+}
+
+/// Self-alignment of an out-of-flow box in one axis relative to its containing block's writing mode.
+@derive(Copy, Eq)
+priv enum OofAlignment {
+    Normal
+    Stretch
+    Start
+    Center
+    End
+}
+
+priv fn OofAlignment.from_resolved(alignment: AlignItems) -> OofAlignment {
+    assert !(alignment.keyword is .SelfStart | .SelfEnd)
+    match alignment.keyword {
+        .Normal => .Normal
+        .Stretch => .Stretch
+        .Center => .Center
+        .End | .FlexEnd | .SelfEnd => .End
+        .Start | .FlexStart | .SelfStart | .Baseline => .Start
+    }
+}
+
+priv fn OofAlignment.physical_edge(a: OofAlignment, reversed: bool) -> AxisStaticEdge {
+    match (a, reversed) {
+        (.Center, _) => .Center
+        (.End, false) => .End
+        (.Normal | .Stretch | .Start, true) => .End
+        (.End, true) => .Start
+        (.Normal | .Stretch | .Start, false) => .Start
+    }
+}
+
+/// Single-axis inputs to CSS Position 3 abspos layout.
+@derive(Copy, Eq)
+priv struct OofAxis {
+    pub cb_size: f32
+    pub inset: Line<Option<f32>>
+    pub margin: Line<Option<f32>>
+    pub static_position: AxisStaticPosition
+    pub alignment: OofAlignment
+    pub safety: AlignmentSafety
+    pub is_inline: bool
+    pub reversed: bool
+    pub is_scroll_axis: bool
+}
+
+priv fn OofAxis.start_edge(axis: OofAxis) -> AxisStaticEdge {
+    if axis.reversed { .End } else { .Start }
+}
+
+priv fn OofAxis.end_edge(axis: OofAxis) -> AxisStaticEdge {
+    if axis.reversed { .Start } else { .End }
+}
+
+/// The inset-modified containing block (IMCB) in this axis.
+priv fn OofAxis.inset_modified_containing_block(axis: OofAxis) -> Line<f32> {
+    let (imcb, weaker_edge): (Line<f32>, AxisStaticEdge) = match (axis.inset.start, axis.inset.end) {
+        (.Some(start), .Some(end)) => (Line { start, end: axis.cb_size - end }, axis.end_edge())
+        (.Some(start), .None) => (Line { start, end: axis.cb_size }, AxisStaticEdge.End)
+        (.None, .Some(end)) => (Line { start: 0.0, end: axis.cb_size - end }, AxisStaticEdge.Start)
+        (.None, .None) => {
+            let sp = axis.static_position
+            let line: Line<f32> = match sp.align.keyword {
+                .Start => Line { start: sp.area.start, end: axis.cb_size }
+                .End => Line { start: 0.0, end: sp.area.end }
+                .Center => {
+                    let center = (sp.area.start + sp.area.end) / 2.0
+                    let start_distance = center
+                    let end_distance = axis.cb_size - center
+                    if f32_abs(start_distance) <= f32_abs(end_distance) {
+                        Line { start: 0.0, end: 2.0 * start_distance }
+                    } else {
+                        Line { start: axis.cb_size - 2.0 * end_distance, end: axis.cb_size }
+                    }
+                }
+            }
+            (line, axis.end_edge())
+        }
+    }
+
+    if imcb.end < imcb.start {
+        if weaker_edge is .Start {
+            imcb.start = imcb.end
+        } else {
+            imcb.end = imcb.start
+        }
+    }
+    imcb
+}
+
+priv fn OofAxis.inset_modified_containing_block_size(axis: OofAxis) -> f32 {
+    let imcb = axis.inset_modified_containing_block()
+    imcb.end - imcb.start
+}
+
+priv fn OofAxis.stretch_fit_size(axis: OofAxis) -> f32 {
+    let non_auto_margin_sum = (axis.margin.start ?? 0.0) + (axis.margin.end ?? 0.0)
+    f32_max(axis.inset_modified_containing_block_size() - non_auto_margin_sum, 0.0)
+}
+
+priv fn OofAxis.is_stretch_sized(axis: OofAxis, is_replaced: bool, is_table: bool) -> bool {
+    let no_auto_inset = axis.inset.start.is_some() && axis.inset.end.is_some()
+    no_auto_inset && match axis.alignment {
+        .Stretch => true
+        .Normal => !is_replaced && !is_table
+        _ => false
+    }
+}
+
+priv fn OofAxis.resolve_margins(axis: OofAxis, size: f32) -> Line<f32> {
+    let both_insets = axis.inset.start.is_some() && axis.inset.end.is_some()
+    let imcb = axis.inset_modified_containing_block()
+    let free_space = imcb.end - imcb.start - size
+    match (axis.margin.start, axis.margin.end) {
+        (.Some(start), .Some(end)) => Line { start, end }
+        _ if !both_insets => Line { start: axis.margin.start ?? 0.0, end: axis.margin.end ?? 0.0 }
+        (.Some(start), .None) => Line { start, end: free_space - start }
+        (.None, .Some(end)) => Line { start: free_space - end, end }
+        (.None, .None) => {
+            if free_space < 0.0 && axis.is_inline {
+                if axis.reversed {
+                    Line { start: free_space, end: 0.0 }
+                } else {
+                    Line { start: 0.0, end: free_space }
+                }
+            } else {
+                Line { start: free_space / 2.0, end: free_space / 2.0 }
+            }
+        }
+    }
+}
+
+priv fn OofAxis.position(axis: OofAxis, size: f32, margin: Line<f32>) -> f32 {
+    let imcb = axis.inset_modified_containing_block()
+    match (axis.inset.start, axis.inset.end) {
+        (.None, .None) => {
+            let sp = axis.static_position
+            let margin_box_size = size + margin.start + margin.end
+            let offset = if sp.align.safety is .Safe && margin_box_size > imcb.end - imcb.start {
+                align_in_line(imcb, margin_box_size, axis.start_edge())
+            } else {
+                align_in_line(sp.area, margin_box_size, sp.align.keyword)
+            }
+            offset + margin.start
+        }
+        (.Some(_), .None) => imcb.start + margin.start
+        (.None, .Some(_)) => imcb.end - size - margin.end
+        (.Some(_), .Some(_)) => {
+            if axis.margin.start.is_none() || axis.margin.end.is_none() {
+                return imcb.start + margin.start
+            }
+            let margin_box_size = size + margin.start + margin.end
+            let imcb_size = imcb.end - imcb.start
+            let edge = axis.alignment.physical_edge(axis.reversed)
+            let margin_box_start: f32 = match axis.safety {
+                .Unsafe => align_in_line(imcb, margin_box_size, edge)
+                .Safe => {
+                    let eff_edge = if margin_box_size > imcb_size { axis.start_edge() } else { edge }
+                    align_in_line(imcb, margin_box_size, eff_edge)
+                }
+                .Default => {
+                    if margin_box_size <= imcb_size || axis.alignment is .Normal {
+                        align_in_line(imcb, margin_box_size, edge)
+                    } else {
+                        let limit = Line {
+                            start: f32_min(imcb.start, 0.0)
+                            end: f32_max(imcb.end, axis.cb_size)
+                        }
+                        if axis.is_scroll_axis {
+                            if axis.reversed {
+                                limit.start = std.f32.NEG_INFINITY
+                            } else {
+                                limit.end = std.f32.INFINITY
+                            }
+                        }
+                        if margin_box_size <= limit.end - limit.start {
+                            let start = align_in_line(imcb, margin_box_size, edge)
+                            f32_max(f32_min(start, limit.end - margin_box_size), limit.start)
+                        } else {
+                            align_in_line(limit, margin_box_size, axis.start_edge())
+                        }
+                    }
+                }
+            }
+            margin_box_start + margin.start
+        }
+    }
+}
+
+/// The result of laying out out-of-flow candidates against an explicit positioning area.
+pub struct OofLayoutResult {
+    pub hoisted: Vec<NodeId>
+    pub unclaimed: OofCandidates
+    pub scrollable_overflow_rect: Rect<f32>
+}
+
+/// The result of laying out a single out-of-flow box.
+pub struct OofBoxLayout {
+    pub layout: Layout
+    pub surfaced: OofCandidates
+    pub overflow: Point<Overflow>
+    pub contain: Contain
+    pub was_cached: bool
+}
+
+/// Run the out-of-flow positioning pass for `node_id` after its layout algorithm produced `output`.
+pub fn compute_oof_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node_id: NodeId,
+    mut output: LayoutOutput,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) {
+    let .Some(area) = output.oof_positioning_area else { return }
+    if output.oof_candidates.is_empty() {
+        tree.clear_hoisted_children(node_id)
+        return
+    }
+
+    let direction = tree.get_style(node_id).direction
+    let claims = tree.get_style(node_id).is_containing_block()
+
+    let candidates = output.oof_candidates.take()
+    let reversed = output.scrollable_overflow_rect.is_reversed()
+    let result = compute_oof_layout_for_area_with_origin(
+        mut tree,
+        node_id,
+        candidates.as_slice(),
+        area,
+        direction,
+        claims,
+        reversed,
+        measure,
+    )
+    tree.clear_hoisted_children(node_id)
+    tree.add_hoisted_children(node_id, result.hoisted.view_of())
+    output.oof_candidates = move result.unclaimed
+
+    let overflow = tree.get_style(node_id).overflow
+    output.scrollable_overflow_rect = finalize_scrollable_overflow(
+        output.scrollable_overflow_rect.rect().union(result.scrollable_overflow_rect),
+        area.size,
+        reversed,
+        overflow.x.is_scroll_container() || overflow.y.is_scroll_container(),
+    )
+}
+
+/// Lay out out-of-flow candidates against an explicit positioning area.
+pub fn compute_oof_layout_for_area<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    geometry_owner: NodeId,
+    candidates: [OofCandidate],
+    area: OofPositioningArea,
+    direction: Direction,
+    claims: ContainingBlockClaims,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> OofLayoutResult {
+    compute_oof_layout_for_area_with_origin(
+        mut tree,
+        geometry_owner,
+        candidates,
+        area,
+        direction,
+        claims,
+        Point { x: direction.is_rtl(), y: false },
+        measure,
+    )
+}
+
+/// Run the positioning pass using the containing block's algorithm-specific physical origins.
+pub fn compute_oof_layout_for_area_with_origin<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    geometry_owner: NodeId,
+    candidates: [OofCandidate],
+    area: OofPositioningArea,
+    direction: Direction,
+    claims: ContainingBlockClaims,
+    reversed: Point<bool>,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> OofLayoutResult {
+    let overflow = tree.get_style(geometry_owner).overflow
+    let hoisted: Vec<NodeId> = []
+    let unclaimed = OofCandidates.new()
+    let raw_overflow = perform_oof_layout(
+        mut tree,
+        geometry_owner,
+        candidates,
+        area.size,
+        area.offset,
+        direction,
+        claims,
+        overflow,
+        reversed,
+        mut hoisted,
+        mut unclaimed,
+        measure,
+    )
+    let finalized = finalize_scrollable_overflow(
+        raw_overflow,
+        area.size,
+        reversed,
+        overflow.x.is_scroll_container() || overflow.y.is_scroll_container(),
+    ).rect()
+    OofLayoutResult {
+        hoisted: move hoisted
+        unclaimed: move unclaimed
+        scrollable_overflow_rect: finalized
+    }
+}
+
+/// Size and position a single out-of-flow box against its containing block and store its layout.
+pub fn layout_oof_box<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    candidate: OofCandidate,
+    initial_area_size: Size<f32>,
+    initial_area_offset: Point<f32>,
+    direction: Direction,
+    container_overflow: Point<Overflow>,
+    grid_owner: Option<NodeId>,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> OofBoxLayout {
+    // Resolve grid area if the containing block is a Grid / Grid Lanes container.
+    let (area_size, area_offset) = match grid_owner {
+        .Some(owner) => {
+            let area_rect = Rect {
+                left: initial_area_offset.x
+                right: initial_area_offset.x + initial_area_size.width
+                top: initial_area_offset.y
+                bottom: initial_area_offset.y + initial_area_size.height
+            }
+            let cstyle: view Style = tree.get_style(candidate.node)
+            let dinfo: view DetailedLayoutInfo = tree.get_detailed_layout_info(owner)
+            match dinfo {
+                .Grid(grid_info) => {
+                    let ga = grid_info.view().resolve_absolute_grid_area(
+                        cstyle.grid_row,
+                        cstyle.grid_column,
+                        direction,
+                        area_rect,
+                    )
+                    (Size { width: ga.right - ga.left, height: ga.bottom - ga.top }, Point { x: ga.left, y: ga.top })
+                }
+                .GridLanes(lanes_info) => {
+                    let ga = lanes_info.view().resolve_absolute_grid_area(
+                        cstyle.grid_row,
+                        cstyle.grid_column,
+                        direction,
+                        area_rect,
+                    )
+                    (Size { width: ga.right - ga.left, height: ga.bottom - ga.top }, Point { x: ga.left, y: ga.top })
+                }
+                .None => (initial_area_size, initial_area_offset)
+            }
+        }
+        .None => (initial_area_size, initial_area_offset)
+    }
+
+    let area_width = area_size.width
+    let area_height = area_size.height
+
+    let child_style: view Style = tree.get_style(candidate.node)
+    let aspect_ratio = child_style.aspect_ratio
+    let margin = Rect {
+        left: child_style.margin.left.resolve_to_option(area_width, { val, basis => tree.calc(val, basis) })
+        right: child_style.margin.right.resolve_to_option(area_width, { val, basis => tree.calc(val, basis) })
+        top: child_style.margin.top.resolve_to_option(area_width, { val, basis => tree.calc(val, basis) })
+        bottom: child_style.margin.bottom.resolve_to_option(area_width, { val, basis => tree.calc(val, basis) })
+    }
+    let padding = rect_lp_resolve_or_zero_opt(child_style.padding, .Some(area_width), { val, basis => tree.calc(val, basis) })
+    let border = rect_lp_resolve_or_zero_opt(child_style.border, .Some(area_width), { val, basis => tree.calc(val, basis) })
+    let padding_border_sum = padding.add(border).sum_axes()
+    let box_sizing_adjustment = if child_style.box_sizing is .ContentBox { padding_border_sum } else { SIZE_ZERO }
+
+    let left = child_style.inset.left.maybe_resolve_f32(area_width, { val, basis => tree.calc(val, basis) })
+    let right = child_style.inset.right.maybe_resolve_f32(area_width, { val, basis => tree.calc(val, basis) })
+    let top = child_style.inset.top.maybe_resolve_f32(area_height, { val, basis => tree.calc(val, basis) })
+    let bottom = child_style.inset.bottom.maybe_resolve_f32(area_height, { val, basis => tree.calc(val, basis) })
+
+    let size_style = child_style.size
+    let style_size = size_opt_maybe_add_f32(
+        size_dim_maybe_resolve_f32(size_style, area_size, { val, basis => tree.calc(val, basis) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+    let min_size = size_opt_maybe_max_f32(
+        size_opt_maybe_add_f32(
+            size_lpa_maybe_resolve_f32(child_style.min_size, area_size, { val, basis => tree.calc(val, basis) })
+                .maybe_apply_aspect_ratio(aspect_ratio),
+            box_sizing_adjustment,
+        ).or(Size { width: .Some(padding_border_sum.width), height: .Some(padding_border_sum.height) }),
+        padding_border_sum,
+    )
+    let max_size = size_opt_maybe_add_f32(
+        size_lpa_maybe_resolve_f32(child_style.max_size, area_size, { val, basis => tree.calc(val, basis) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+    let known_dimensions = size_opt_maybe_clamp(style_size, min_size, max_size)
+
+    let is_replaced = child_style.is_replaced()
+    let is_table = child_style.item_is_table
+    let item_direction = child_style.direction
+    let justify_self = (child_style.justify_self ?? ALIGN_ITEMS_NORMAL).resolve_self_relative(item_direction, direction, true)
+    let align_self = (child_style.align_self ?? ALIGN_ITEMS_NORMAL).resolve_self_relative(item_direction, direction, false)
+    let overflow = child_style.overflow
+    let scrollbar_width = child_style.scrollbar_width
+    let contain = child_style.contain
+
+    // Convert static position from containing block's border box to inset-resolution area.
+    let static_position = Point {
+        x: AxisStaticPosition {
+            area: Line {
+                start: candidate.static_position.x.area.start - area_offset.x
+                end: candidate.static_position.x.area.end - area_offset.x
+            }
+            align: candidate.static_position.x.align
+        }
+        y: AxisStaticPosition {
+            area: Line {
+                start: candidate.static_position.y.area.start - area_offset.y
+                end: candidate.static_position.y.area.end - area_offset.y
+            }
+            align: candidate.static_position.y.align
+        }
+    }
+
+    let horizontal = OofAxis {
+        cb_size: area_width
+        inset: Line { start: left, end: right }
+        margin: Line { start: margin.left, end: margin.right }
+        static_position: static_position.x
+        alignment: OofAlignment.from_resolved(justify_self)
+        safety: justify_self.safety
+        is_inline: true
+        reversed: direction.is_rtl()
+        is_scroll_axis: container_overflow.x.is_scroll_container()
+    }
+    let vertical = OofAxis {
+        cb_size: area_height
+        inset: Line { start: top, end: bottom }
+        margin: Line { start: margin.top, end: margin.bottom }
+        static_position: static_position.y
+        alignment: OofAlignment.from_resolved(align_self)
+        safety: align_self.safety
+        is_inline: false
+        reversed: false
+        is_scroll_axis: container_overflow.y.is_scroll_container()
+    }
+
+    let stretch_fit_size = Size {
+        width: horizontal.stretch_fit_size()
+        height: vertical.stretch_fit_size()
+    }
+    let avail_raw = stretch_fit_size
+    if is_table {
+        let non_auto_margin = Rect {
+            left: margin.left ?? 0.0
+            right: margin.right ?? 0.0
+            top: margin.top ?? 0.0
+            bottom: margin.bottom ?? 0.0
+        }
+        avail_raw = avail_raw.f32_min(Size {
+            width: f32_max(area_width - non_auto_margin.horizontal_axis_sum(), 0.0)
+            height: f32_max(area_height - non_auto_margin.vertical_axis_sum(), 0.0)
+        })
+    }
+    let clamped_avail = size_f32_maybe_clamp(avail_raw, min_size, max_size)
+    let available_space = Size {
+        width: AvailableSpace.Definite(clamped_avail.width)
+        height: AvailableSpace.Definite(clamped_avail.height)
+    }
+
+    let keyword_height_is_measured = if size_style.width.is_sizing_keyword() || size_style.height.is_sizing_keyword() {
+        let kw_out = resolve_absolute_sizing_keywords(
+            mut tree,
+            candidate.node,
+            mut known_dimensions,
+            size_style,
+            area_size,
+            Rect { left, right, top, bottom },
+            margin,
+            .ContentSize,
+            measure,
+        )
+        known_dimensions = size_opt_maybe_clamp(
+            known_dimensions.maybe_apply_aspect_ratio(aspect_ratio),
+            min_size,
+            max_size,
+        )
+        kw_out.height_is_measured
+    } else {
+        false
+    }
+
+    let stretch_width = known_dimensions.width.is_none() && horizontal.is_stretch_sized(is_replaced, is_table)
+    let stretch_height = known_dimensions.height.is_none() && vertical.is_stretch_sized(is_replaced, is_table)
+    let both_explicit_stretch = (horizontal.alignment is .Stretch) && (vertical.alignment is .Stretch)
+    let stretch_aspect_ratio: Option<f32> = if stretch_width && stretch_height && both_explicit_stretch { .None } else { aspect_ratio }
+    if stretch_width {
+        if is_table {
+            min_size.width = .Some(f32_max(min_size.width ?? 0.0, stretch_fit_size.width))
+        } else {
+            known_dimensions.width = .Some(stretch_fit_size.width)
+            known_dimensions = size_opt_maybe_clamp(
+                known_dimensions.maybe_apply_aspect_ratio(stretch_aspect_ratio),
+                min_size,
+                max_size,
+            )
+        }
+    }
+    if known_dimensions.height.is_none() && stretch_height {
+        if is_table {
+            min_size.height = .Some(f32_max(min_size.height ?? 0.0, stretch_fit_size.height))
+        } else {
+            known_dimensions.height = .Some(stretch_fit_size.height)
+            known_dimensions = size_opt_maybe_clamp(
+                known_dimensions.maybe_apply_aspect_ratio(stretch_aspect_ratio),
+                min_size,
+                max_size,
+            )
+        }
+    }
+
+    let height_is_definite = known_dimensions.height.is_some() && !keyword_height_is_measured
+
+    let raw_final_size: Size<f32> = match (known_dimensions.width, known_dimensions.height) {
+        (.Some(w), .Some(h)) => Size { width: w, height: h }
+        _ => {
+            let measured = tree.measure_child_size_both(
+                candidate.node,
+                known_dimensions,
+                Size { width: .Some(area_size.width), height: .Some(area_size.height) },
+                available_space,
+                .ContentSize,
+                LINE_FALSE,
+                measure,
+            )
+            known_dimensions.unwrap_or(measured)
+        }
+    }
+    let final_size = size_f32_maybe_clamp(raw_final_size, min_size, max_size)
+
+    let layout_input = LayoutInput {
+        known_dimensions: Size { width: .Some(final_size.width), height: .Some(final_size.height) }
+        known_dimensions_are_definite: Size { width: true, height: height_is_definite }
+        parent_size: Size { width: .Some(area_size.width), height: .Some(area_size.height) }
+        available_space
+        sizing_mode: .ContentSize
+        axis: .Both
+        run_mode: .PerformLayout
+        vertical_margins_are_collapsible: LINE_FALSE
+    }
+    let was_cached = tree.cache_has(candidate.node, layout_input)
+    let layout_output = tree.compute_child_layout(candidate.node, layout_input, measure)
+
+    let horizontal_margin = horizontal.resolve_margins(final_size.width)
+    let vertical_margin = vertical.resolve_margins(final_size.height)
+    let resolved_margin = Rect {
+        left: horizontal_margin.start
+        right: horizontal_margin.end
+        top: vertical_margin.start
+        bottom: vertical_margin.end
+    }
+
+    let location = Point {
+        x: horizontal.position(final_size.width, horizontal_margin) + area_offset.x
+        y: vertical.position(final_size.height, vertical_margin) + area_offset.y
+    }
+
+    let scrollbar_size = Size {
+        width: if overflow.y is .Scroll { scrollbar_width } else { 0.0 }
+        height: if overflow.x is .Scroll { scrollbar_width } else { 0.0 }
+    }
+
+    let layout = Layout {
+        order: candidate.order
+        size: final_size
+        scrollable_overflow_rect: layout_output.scrollable_overflow_rect
+        scrollbar_size
+        location
+        padding
+        border
+        margin: resolved_margin
+    }
+    tree.set_unrounded_layout(candidate.node, layout)
+
+    OofBoxLayout {
+        layout
+        surfaced: layout_output.oof_candidates.take()
+        overflow
+        contain
+        was_cached
+    }
+}
+
+/// Perform final layout on out-of-flow candidates claimed by `node_id` and collect unclaimed ones.
+pub fn perform_oof_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node_id: NodeId,
+    candidates: [OofCandidate],
+    area_size: Size<f32>,
+    area_offset: Point<f32>,
+    direction: Direction,
+    claims: ContainingBlockClaims,
+    container_overflow: Point<Overflow>,
+    reversed: Point<bool>,
+    mut hoisted: Vec<NodeId>,
+    mut unclaimed: OofCandidates,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> Rect<f32> {
+    let absolute_overflow_rect = RECT_ZERO
+    if direction.is_rtl() {
+        absolute_overflow_rect = absolute_overflow_rect.union(Rect {
+            left: 0.0
+            right: f32_max(area_size.width, 0.0)
+            top: 0.0
+            bottom: 0.0
+        })
+    }
+
+    if candidates.len() == 0 {
+        return absolute_overflow_rect
+    }
+
+    let is_scroll_container = container_overflow.x.is_scroll_container() || container_overflow.y.is_scroll_container()
+    let overflow_container = ScrollableOverflowContainer {
+        parent_is_scroll_container: is_scroll_container
+        parent_size: area_size
+        reversed
+        padding: RECT_ZERO
+    }
+
+    let worklist: Vec<OofCandidate> = []
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if claims.for_position(cand.position) {
+            worklist.push(cand)
+        } else {
+            unclaimed.push(cand)
+        }
+    }
+
+    let index: u64 = 0
+    while index < worklist.len() {
+        let cand = worklist[index]
+        index += 1
+        hoisted.push(cand.node)
+
+        let box_res = layout_oof_box(
+            mut tree,
+            cand,
+            area_size,
+            area_offset,
+            direction,
+            container_overflow,
+            .Some(node_id),
+            measure,
+        )
+        let location = box_res.layout.location
+        let final_size = box_res.layout.size
+
+        let surfaced = move box_res.surfaced
+        if !surfaced.is_empty() {
+            surfaced.translate(location)
+            for s_idx in 0..surfaced.len() {
+                let sc = surfaced.items[s_idx]
+                if claims.for_position(sc.position) {
+                    worklist.push(sc)
+                } else {
+                    unclaimed.push(sc)
+                }
+            }
+        }
+
+        let relative_location = Point { x: location.x - area_offset.x, y: location.y - area_offset.y }
+        absolute_overflow_rect = absolute_overflow_rect.union(compute_scrollable_overflow_contribution(
+            relative_location,
+            final_size,
+            box_res.layout.scrollable_overflow_rect.rect(),
+            box_res.layout.border,
+            box_res.overflow,
+            box_res.contain,
+            overflow_container,
+            RECT_ZERO,
+        ))
+    }
+
+    absolute_overflow_rect
+}

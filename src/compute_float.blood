@@ -1,0 +1,774 @@
+namespace taffy
+
+/// Tolerance used when checking whether a box fits in a horizontal space, to absorb `f32`
+/// rounding errors (e.g. percentage widths and margins summing to 100%).
+pub const FLOAT_FIT_TOLERANCE: f32 = 0.001
+
+/// Sentinel `FloatInsets` representing no floats on either side (`-inf`, `-inf`).
+priv fn float_insets_no_floats() -> FloatInsets {
+    FloatInsets { left: std.f32.NEG_INFINITY, right: std.f32.NEG_INFINITY }
+}
+
+/// Get the inset on the side a box floated in `direction` is floated towards.
+priv fn float_insets_get(f: FloatInsets, direction: FloatDirection) -> f32 {
+    match direction {
+        .Left => f.left
+        .Right => f.right
+    }
+}
+
+/// Return a new `FloatInsets` with `direction` set to `val`.
+priv fn float_insets_with(f: FloatInsets, direction: FloatDirection, val: f32) -> FloatInsets {
+    match direction {
+        .Left => FloatInsets { left: val, right: f.right }
+        .Right => FloatInsets { left: f.left, right: val }
+    }
+}
+
+/// Whether a float occupies horizontal space on `side`.
+priv fn float_insets_has_float(f: FloatInsets, side: FloatDirection) -> bool {
+    float_insets_get(f, side) != std.f32.NEG_INFINITY
+}
+
+/// Whether either edge of `a` would narrow the space left by `b`.
+priv fn float_insets_narrows(a: FloatInsets, b: FloatInsets) -> bool {
+    a.left > b.left || a.right > b.right
+}
+
+/// Slot index `0` for `Left`, `1` for `Right`.
+priv fn float_dir_slot(d: FloatDirection) -> u64 {
+    match d {
+        .Left => 0
+        .Right => 1
+    }
+}
+
+/// Whether a floated box of `width` fits horizontally given `float_insets` and `cb_insets`
+/// (CSS2 §9.5.1 rules 3 and 7).
+priv fn float_fits_horizontally(
+    width: f32,
+    direction: FloatDirection,
+    bfc_width: f32,
+    float_insets: FloatInsets,
+    cb_insets: FloatInsets,
+) -> bool {
+    let lead = direction
+    let trail = direction.opposite()
+    let x_inset = f32_max(float_insets_get(float_insets, lead), float_insets_get(cb_insets, lead))
+    let fits_opposite_floats = !float_insets_has_float(float_insets, trail)
+        || x_inset + width <= bfc_width - float_insets_get(float_insets, trail) + FLOAT_FIT_TOLERANCE
+    let fits_containing_block = !float_insets_has_float(float_insets, lead)
+        || x_inset + width <= bfc_width - float_insets_get(cb_insets, trail) + FLOAT_FIT_TOLERANCE
+    fits_opposite_floats && fits_containing_block
+}
+
+/// An empty "slot" that avoids floats, suitable for non-floated content.
+@derive(Copy, Eq)
+pub struct ContentSlot {
+    /// The index of the segment that the slot starts in
+    pub segment_id: Option<u64> = .None
+    /// The x position of the start of the slot
+    pub x: f32 = 0.0
+    /// The y position of the start of the slot
+    pub y: f32 = 0.0
+    /// The width of the slot
+    pub width: f32 = 0.0
+    /// The height of the slot
+    pub height: f32 = 0.0
+}
+
+pub fn ContentSlot.default() -> ContentSlot {
+    ContentSlot {}
+}
+
+/// An empty "slot" that avoids floats, suitable for a box that establishes an independent
+/// formatting context (whose border box must not overlap floats).
+@derive(Copy, Eq)
+pub struct BfcSlot {
+    /// The index of the segment that the slot starts in
+    pub segment_id: Option<u64> = .None
+    /// The x position of the start of the slot (border box edge)
+    pub x: f32 = 0.0
+    /// The y position of the start of the slot
+    pub y: f32 = 0.0
+    /// Space available for the box's border box
+    pub border_width: f32 = 0.0
+    /// Width that an auto width resolves to (before min/max constraints)
+    pub stretch_width: f32 = 0.0
+    /// How far down from the slot's top its widths stay valid
+    pub height: f32 = 0.0
+}
+
+pub fn BfcSlot.default() -> BfcSlot {
+    BfcSlot {}
+}
+
+/// A placed floated box within a `FloatContext`.
+@derive(Copy, Eq)
+pub struct PlacedFloatedBox {
+    /// Caller-defined id that the box was placed with
+    pub id: u64 = 0
+    /// The width of the box
+    pub width: f32 = 0.0
+    /// The height of the box
+    pub height: f32 = 0.0
+    /// Horizontal distance from the edge the box is floated towards
+    pub x_inset: f32 = 0.0
+    /// Vertical distance from top edge of the container
+    pub y: f32 = 0.0
+}
+
+/// A non-overlapping horizontal segment of a Block Formatting Context container.
+@derive(Copy, Eq)
+pub struct FloatSegment {
+    /// Vertical start of the segment
+    pub y_start: f32
+    /// Vertical end of the segment
+    pub y_end: f32
+    /// Edges of floats occupying this segment, relative to the BFC
+    pub insets: FloatInsets
+}
+
+/// Helper for checking whether a floated box fits across a contiguous run of segments.
+@derive(Copy, Eq)
+priv struct FloatFitter {
+    pub bfc_width: f32
+    pub slot_height: f64
+    pub float_insets: FloatInsets
+    pub cb_insets: FloatInsets
+}
+
+priv fn FloatFitter.new(bfc_width: f32, slot_height: f32, cb_insets: FloatInsets) -> FloatFitter {
+    FloatFitter {
+        bfc_width
+        slot_height: slot_height.to_f64()
+        float_insets: float_insets_no_floats()
+        cb_insets
+    }
+}
+
+priv fn FloatFitter.union_insets(mut f: FloatFitter, insets: FloatInsets) {
+    f.float_insets = f.float_insets.max(insets)
+}
+
+priv fn FloatFitter.placed_inset(f: FloatFitter, direction: FloatDirection) -> f32 {
+    f32_max(float_insets_get(f.float_insets, direction), float_insets_get(f.cb_insets, direction))
+}
+
+priv fn FloatFitter.fits_horizontally(f: FloatFitter, width: f32, direction: FloatDirection) -> bool {
+    float_fits_horizontally(width, direction, f.bfc_width, f.float_insets, f.cb_insets)
+}
+
+priv fn FloatFitter.add_height(mut f: FloatFitter, height: f32) {
+    f.slot_height += height.to_f64()
+}
+
+priv fn FloatFitter.fits_vertically(f: FloatFitter, height: f32) -> bool {
+    f.slot_height >= height.to_f64()
+}
+
+/// Result of scanning segments for a float placement slot.
+@derive(Copy, Eq)
+priv struct FloatPlacementScan {
+    pub start: Option<u64>
+    pub end: Option<u64>
+    pub start_y: f32
+    pub placed_inset: f32
+}
+
+/// A context for placing floated boxes within a Block Formatting Context.
+pub struct FloatContext {
+    pub available_width: f32
+    pub has_floats: bool
+    pub left_floats: Vec<PlacedFloatedBox>
+    pub right_floats: Vec<PlacedFloatedBox>
+    pub segments: Vec<FloatSegment>
+    pub last_placed_left: IndexRange
+    pub last_placed_right: IndexRange
+    pub clear_bottoms: [Option<f32>; 2]
+    pub float_ceiling: Option<f32>
+}
+
+/// Create a new empty `FloatContext`.
+pub fn FloatContext.new() -> FloatContext {
+    FloatContext {
+        available_width: 0.0
+        has_floats: false
+        left_floats: []
+        right_floats: []
+        segments: []
+        last_placed_left: IndexRange { start: 0, end: 0 }
+        last_placed_right: IndexRange { start: 0, end: 0 }
+        clear_bottoms: [.None, .None]
+        float_ceiling: .None
+    }
+}
+
+/// Whether the float context contains any floats.
+pub fn FloatContext.has_any_floats(fc: FloatContext) -> bool {
+    fc.has_floats
+}
+
+/// Whether the float context contains any floats extending to or below `min_y`.
+pub fn FloatContext.has_active_floats(fc: FloatContext, min_y: f32) -> bool {
+    if !fc.has_floats || fc.segments.is_empty() {
+        return false
+    }
+    fc.segments[fc.segments.len() - 1].y_end > min_y
+}
+
+/// Set the available width of the `FloatContext`.
+pub fn FloatContext.set_width(mut fc: FloatContext, available_width: f32) {
+    fc.available_width = available_width
+}
+
+/// Return a slice view of placed left floats.
+pub fn FloatContext.left_floats_view(fc: FloatContext) -> [PlacedFloatedBox] {
+    fc.left_floats.view_of()
+}
+
+/// Return a slice view of placed right floats.
+pub fn FloatContext.right_floats_view(fc: FloatContext) -> [PlacedFloatedBox] {
+    fc.right_floats.view_of()
+}
+
+/// Compute the `(x, y)` coordinates of a placed float on the `direction` side.
+pub fn FloatContext.placed_position(fc: FloatContext, placed: PlacedFloatedBox, direction: FloatDirection) -> Point<f32> {
+    match direction {
+        .Left => Point { x: placed.x_inset, y: placed.y }
+        .Right => Point { x: fc.available_width - placed.x_inset - placed.width, y: placed.y }
+    }
+}
+
+/// Divide segment `idx` at `divide_at_y` into two contiguous segments.
+priv fn FloatContext.subdivide_segment(mut fc: FloatContext, idx: u64, divide_at_y: f32) {
+    let old_seg = fc.segments[idx]
+    assert divide_at_y > old_seg.y_start && divide_at_y < old_seg.y_end
+    let new_seg = FloatSegment { y_start: divide_at_y, y_end: old_seg.y_end, insets: old_seg.insets }
+    fc.segments[idx].y_end = divide_at_y
+    try {
+        fc.segments.insert_copy(idx + 1, new_seg)?
+    } catch {
+        std.NotFound => { assert false }
+    }
+}
+
+/// Update `last_placed_left` or `last_placed_right` with `max` of `start` and `end`.
+priv fn FloatContext.update_last_placed_float(mut fc: FloatContext, direction: FloatDirection, start: u64, end: u64) {
+    match direction {
+        .Left => {
+            if start > fc.last_placed_left.start { fc.last_placed_left.start = start }
+            if end > fc.last_placed_left.end { fc.last_placed_left.end = end }
+        }
+        .Right => {
+            if start > fc.last_placed_right.start { fc.last_placed_right.start = start }
+            if end > fc.last_placed_right.end { fc.last_placed_right.end = end }
+        }
+    }
+}
+
+/// Get the end segment of the last float on side(s) specified by `clear`.
+priv fn FloatContext.cleared_segment(fc: FloatContext, clear: Clear) -> Option<u64> {
+    let left_end = fc.last_placed_left.end
+    let right_end = fc.last_placed_right.end
+    match clear {
+        .Left if left_end > 0 => .Some(left_end)
+        .Right if right_end > 0 => .Some(right_end)
+        .Both if left_end > 0 || right_end > 0 => .Some(if left_end > right_end { left_end } else { right_end })
+        _ => .None
+    }
+}
+
+/// Get the bottom of the lowest relevant float for `clear`.
+pub fn FloatContext.cleared_threshold(fc: FloatContext, clear: Clear) -> Option<f32> {
+    match clear {
+        .Left => fc.clear_bottoms[0]
+        .Right => fc.clear_bottoms[1]
+        .Both => match (fc.clear_bottoms[0], fc.clear_bottoms[1]) {
+            (.Some(l), .Some(r)) => .Some(f32_max(l, r))
+            (l, r) => opt_or(l, r)
+        }
+        .None => .None
+    }
+}
+
+/// Find the first segment at or after `hwm` whose `y_end > min_y`.
+priv fn FloatContext.find_first_segment_after(fc: FloatContext, hwm: u64, min_y: f32) -> u64 {
+    let len = fc.segments.len()
+    let i = hwm
+    while i < len {
+        if fc.segments[i].y_end > min_y {
+            return i
+        }
+        i += 1
+    }
+    len
+}
+
+/// Scan segments starting at `init_start_idx` to locate a placement range for `floated_box`.
+priv fn scan_float_placement(
+    fc: FloatContext,
+    init_start_idx: u64,
+    init_start_y: f32,
+    floated_box: Size<f32>,
+    direction: FloatDirection,
+    cb_insets: FloatInsets,
+) -> FloatPlacementScan {
+    let seg_len = fc.segments.len()
+    let start_idx = init_start_idx
+    let start_y = init_start_y
+    let end_idx = start_idx
+
+    loop {
+        if start_idx >= seg_len {
+            return FloatPlacementScan {
+                start: .None
+                end: .None
+                start_y
+                placed_inset: float_insets_get(cb_insets, direction)
+            }
+        }
+        let start_seg = fc.segments[start_idx]
+        if !float_fits_horizontally(floated_box.width, direction, fc.available_width, start_seg.insets, cb_insets) {
+            start_idx += 1
+            if start_idx > end_idx { end_idx = start_idx }
+            continue
+        }
+
+        start_y = f32_max(start_y, start_seg.y_start)
+        let available_height = start_seg.y_end - start_y
+        let fitter = FloatFitter.new(fc.available_width, available_height, cb_insets)
+        fitter.union_insets(start_seg.insets)
+
+        let failed_horizontal = false
+        loop {
+            if end_idx >= seg_len {
+                return FloatPlacementScan {
+                    start: .Some(start_idx)
+                    end: .None
+                    start_y
+                    placed_inset: fitter.placed_inset(direction)
+                }
+            }
+            let end_seg = fc.segments[end_idx]
+            fitter.union_insets(end_seg.insets)
+            if !fitter.fits_horizontally(floated_box.width, direction) {
+                failed_horizontal = true
+                break
+            }
+            if end_idx != start_idx {
+                fitter.add_height(end_seg.y_end - end_seg.y_start)
+            }
+            if !fitter.fits_vertically(floated_box.height) {
+                end_idx += 1
+                continue
+            }
+            return FloatPlacementScan {
+                start: .Some(start_idx)
+                end: .Some(end_idx)
+                start_y
+                placed_inset: fitter.placed_inset(direction)
+            }
+        }
+        if failed_horizontal {
+            start_idx += 1
+            if start_idx > end_idx { end_idx = start_idx }
+        }
+    }
+}
+
+/// Inner implementation of float placement.
+priv fn FloatContext.place_floated_box_inner(
+    mut fc: FloatContext,
+    id: u64,
+    floated_box: Size<f32>,
+    raw_min_y: f32,
+    containing_block_insets: FloatInsets,
+    direction: FloatDirection,
+    clear: Clear,
+) -> PlacedFloatedBox {
+    let min_y = f32_max(
+        f32_max(raw_min_y, fc.float_ceiling ?? std.f32.NEG_INFINITY),
+        fc.cleared_threshold(clear) ?? std.f32.NEG_INFINITY,
+    )
+
+    let float_start = if fc.last_placed_left.start > fc.last_placed_right.start {
+        fc.last_placed_left.start
+    } else {
+        fc.last_placed_right.start
+    }
+    let hwm: u64 = match clear {
+        .Left => if fc.last_placed_left.end > float_start { fc.last_placed_left.end } else { float_start }
+        .Right => if fc.last_placed_right.end > float_start { fc.last_placed_right.end } else { float_start }
+        .Both => if fc.last_placed_left.end > fc.last_placed_right.end {
+            fc.last_placed_left.end
+        } else {
+            fc.last_placed_right.end
+        }
+        .None => float_start
+    }
+
+    let init_start_idx = fc.find_first_segment_after(hwm, min_y)
+    let scan = scan_float_placement(fc, init_start_idx, min_y, floated_box, direction, containing_block_insets)
+    let start_y = scan.start_y
+    let placed_inset = scan.placed_inset
+
+    // Case 1: placed after all existing segments
+    let .Some(start_idx) = scan.start else {
+        let last_y_end = if fc.segments.is_empty() {
+            std.f32.NEG_INFINITY
+        } else {
+            fc.segments[fc.segments.len() - 1].y_end
+        }
+        if start_y > last_y_end {
+            fc.segments.push(FloatSegment {
+                y_start: last_y_end
+                y_end: start_y
+                insets: float_insets_no_floats()
+            })
+        }
+        let eff_start_y = f32_max(last_y_end, start_y)
+        let insets = if floated_box.width > 0.0 {
+            float_insets_with(float_insets_no_floats(), direction, placed_inset + floated_box.width)
+        } else {
+            float_insets_no_floats()
+        }
+        fc.segments.push(FloatSegment {
+            y_start: eff_start_y
+            y_end: eff_start_y + floated_box.height
+            insets
+        })
+        let placed_start = fc.segments.len() - 1
+        fc.update_last_placed_float(direction, placed_start, placed_start + 1)
+        return PlacedFloatedBox {
+            id
+            width: floated_box.width
+            height: floated_box.height
+            y: eff_start_y
+            x_inset: placed_inset
+        }
+    }
+
+    let end_opt = scan.end
+    if start_y != fc.segments[start_idx].y_start {
+        fc.subdivide_segment(start_idx, start_y)
+        start_idx += 1
+        if end_opt is .Some(e) {
+            end_opt = .Some(e + 1)
+        }
+    }
+
+    if floated_box.height == 0.0 {
+        let seg_copy = fc.segments[start_idx]
+        let zero_seg = FloatSegment { y_start: start_y, y_end: start_y, insets: seg_copy.insets }
+        try {
+            fc.segments.insert_copy(start_idx, zero_seg)?
+        } catch {
+            std.NotFound => { assert false }
+        }
+        end_opt = .Some(start_idx)
+    }
+
+    let end_idx: u64 = match end_opt {
+        .None => {
+            let last_y_end = fc.segments[fc.segments.len() - 1].y_end
+            let end_y = start_y + floated_box.height
+            if end_y > last_y_end {
+                fc.segments.push(FloatSegment {
+                    y_start: last_y_end
+                    y_end: end_y
+                    insets: float_insets_no_floats()
+                })
+            }
+            fc.segments.len() - 1
+        }
+        .Some(e_idx) => {
+            let ei = e_idx
+            let end_y = start_y + floated_box.height
+            while ei > start_idx && end_y <= fc.segments[ei].y_start {
+                ei -= 1
+            }
+            if fc.segments[ei].y_start < end_y && end_y < fc.segments[ei].y_end {
+                fc.subdivide_segment(ei, end_y)
+            }
+            ei
+        }
+    }
+
+    if floated_box.width > 0.0 {
+        let edge_val = placed_inset + floated_box.width
+        for i in start_idx..=end_idx {
+            fc.segments[i].insets = float_insets_with(fc.segments[i].insets, direction, edge_val)
+        }
+    }
+
+    fc.update_last_placed_float(direction, start_idx, end_idx + 1)
+
+    PlacedFloatedBox {
+        id
+        width: floated_box.width
+        height: floated_box.height
+        y: start_y
+        x_inset: placed_inset
+    }
+}
+
+/// Position a floated box with the context, returning its `(x, y)` coordinates.
+pub fn FloatContext.place_floated_box(
+    mut fc: FloatContext,
+    id: u64,
+    floated_box: Size<f32>,
+    min_y: f32,
+    containing_block_insets: FloatInsets,
+    direction: FloatDirection,
+    clear: Clear,
+) -> Point<f32> {
+    fc.has_floats = true
+    let placed = fc.place_floated_box_inner(id, floated_box, min_y, containing_block_insets, direction, clear)
+
+    let slot = float_dir_slot(direction)
+    let bottom = placed.y + placed.height
+    fc.clear_bottoms[slot] = match fc.clear_bottoms[slot] {
+        .Some(b) => .Some(f32_max(b, bottom))
+        .None => .Some(bottom)
+    }
+    fc.float_ceiling = match fc.float_ceiling {
+        .Some(c) => .Some(f32_max(c, placed.y))
+        .None => .Some(placed.y)
+    }
+
+    let pos = fc.placed_position(placed, direction)
+    match direction {
+        .Left => fc.left_floats.push(placed)
+        .Right => fc.right_floats.push(placed)
+    }
+    pos
+}
+
+/// Search for a space suitable for laying out non-floated content into.
+pub fn FloatContext.find_content_slot(
+    fc: FloatContext,
+    raw_min_y: f32,
+    height: f32,
+    containing_block_insets: FloatInsets,
+    clear: Clear,
+    after: Option<u64>,
+) -> ContentSlot {
+    if !fc.has_active_floats(raw_min_y) {
+        return ContentSlot {
+            segment_id: .None
+            x: containing_block_insets.left
+            y: raw_min_y
+            width: fc.available_width - containing_block_insets.left - containing_block_insets.right
+            height: std.f32.INFINITY
+        }
+    }
+
+    let min_y = f32_max(raw_min_y, fc.cleared_threshold(clear) ?? std.f32.NEG_INFINITY)
+    let at_least: u64 = match after {
+        .Some(idx) => idx + 1
+        .None => 0
+    }
+    let cleared_seg: u64 = fc.cleared_segment(clear) ?? 0
+    let hwm: u64 = if at_least > cleared_seg { at_least } else { cleared_seg }
+
+    let start_idx = fc.find_first_segment_after(hwm, min_y)
+    if start_idx < fc.segments.len() {
+        let seg = fc.segments[start_idx]
+        let y = f32_max(seg.y_start, min_y)
+        let end_y = y + height
+
+        let insets = containing_block_insets.max(seg.insets)
+        let slot_height = std.f32.INFINITY
+        for i in (start_idx + 1)..fc.segments.len() {
+            let next_seg = fc.segments[i]
+            if next_seg.y_start < end_y {
+                insets = insets.max(next_seg.insets)
+            } else if float_insets_narrows(next_seg.insets, insets) {
+                slot_height = next_seg.y_start - y
+                break
+            }
+        }
+        ContentSlot {
+            segment_id: .Some(start_idx)
+            x: insets.left
+            y
+            width: fc.available_width - insets.left - insets.right
+            height: slot_height
+        }
+    } else {
+        let last_end = if fc.segments.is_empty() {
+            min_y
+        } else {
+            fc.segments[fc.segments.len() - 1].y_end
+        }
+        ContentSlot {
+            segment_id: .None
+            x: containing_block_insets.left
+            y: f32_max(last_end, min_y)
+            width: fc.available_width - containing_block_insets.left - containing_block_insets.right
+            height: std.f32.INFINITY
+        }
+    }
+}
+
+/// Search for a space suitable for a box that establishes an independent formatting context.
+pub fn FloatContext.find_bfc_slot(
+    fc: FloatContext,
+    raw_min_y: f32,
+    min_height: f32,
+    containing_block_insets: FloatInsets,
+    margins: FloatInsets,
+    direction: Direction,
+    clear: Clear,
+    after: Option<u64>,
+) -> BfcSlot {
+    let margin_insets = containing_block_insets.add(margins)
+    let no_float_width = fc.available_width - margin_insets.left - margin_insets.right
+    let no_float_slot = BfcSlot {
+        segment_id: .None
+        x: margin_insets.left
+        y: raw_min_y
+        border_width: no_float_width
+        stretch_width: no_float_width
+        height: std.f32.INFINITY
+    }
+
+    if !fc.has_active_floats(raw_min_y) {
+        return no_float_slot
+    }
+
+    let min_y = f32_max(raw_min_y, fc.cleared_threshold(clear) ?? std.f32.NEG_INFINITY)
+    let at_least: u64 = match after {
+        .Some(idx) => idx + 1
+        .None => 0
+    }
+    let cleared_seg: u64 = fc.cleared_segment(clear) ?? 0
+    let hwm: u64 = if at_least > cleared_seg { at_least } else { cleared_seg }
+
+    let start_idx = fc.find_first_segment_after(hwm, min_y)
+    if start_idx < fc.segments.len() {
+        let seg = fc.segments[start_idx]
+        let y = f32_max(seg.y_start, min_y)
+
+        let insets = seg.insets
+        let idx = start_idx + 1
+        while idx < fc.segments.len() && fc.segments[idx].y_start < y + min_height {
+            insets = insets.max(fc.segments[idx].insets)
+            idx += 1
+        }
+        let slot_height = std.f32.INFINITY
+        while idx < fc.segments.len() {
+            if float_insets_narrows(fc.segments[idx].insets, insets) {
+                slot_height = fc.segments[idx].y_start - y
+                break
+            }
+            idx += 1
+        }
+
+        let lead: FloatDirection = match direction {
+            .Ltr => .Left
+            .Rtl => .Right
+        }
+        let trail = lead.opposite()
+        let has_lead_float = float_insets_has_float(insets, lead)
+        let has_trail_float = float_insets_has_float(insets, trail)
+
+        let fit_lead = if has_lead_float {
+            f32_max(float_insets_get(insets, lead), float_insets_get(margin_insets, lead))
+        } else if has_trail_float {
+            f32_max(float_insets_get(margin_insets, lead), float_insets_get(containing_block_insets, lead))
+        } else {
+            float_insets_get(margin_insets, lead)
+        }
+        let fit_trail = if has_trail_float {
+            f32_max(float_insets_get(insets, trail), float_insets_get(containing_block_insets, trail))
+        } else if has_lead_float {
+            float_insets_get(containing_block_insets, trail)
+        } else {
+            f32_min(float_insets_get(margin_insets, trail), float_insets_get(containing_block_insets, trail))
+        }
+        let stretch_trail = if has_trail_float {
+            f32_max(float_insets_get(insets, trail), float_insets_get(margin_insets, trail))
+        } else if has_lead_float {
+            f32_max(float_insets_get(margin_insets, trail), float_insets_get(containing_block_insets, trail))
+        } else {
+            float_insets_get(margin_insets, trail)
+        }
+
+        let fit_insets = float_insets_with(float_insets_with(FLOAT_INSETS_ZERO, lead, fit_lead), trail, fit_trail)
+        let stretch_insets = float_insets_with(float_insets_with(FLOAT_INSETS_ZERO, lead, fit_lead), trail, stretch_trail)
+
+        BfcSlot {
+            segment_id: .Some(start_idx)
+            x: fit_insets.left
+            y
+            border_width: fc.available_width - fit_insets.left - fit_insets.right
+            stretch_width: fc.available_width - stretch_insets.left - stretch_insets.right
+            height: slot_height
+        }
+    } else {
+        let last_end = if fc.segments.is_empty() {
+            min_y
+        } else {
+            fc.segments[fc.segments.len() - 1].y_end
+        }
+        BfcSlot {
+            y: f32_max(last_end, min_y)
+            ..no_float_slot
+        }
+    }
+}
+
+/// Context for computing the intrinsic width contribution of a set of floats.
+@derive(Copy, Eq)
+pub struct FloatIntrinsicWidthCalculator {
+    pub available_width: AvailableSpace
+    pub side_sums: [f32; 2]
+    pub contribution: f32
+    pub widest: f32
+}
+
+/// Create a new `FloatIntrinsicWidthCalculator`.
+pub fn FloatIntrinsicWidthCalculator.new(available_width: AvailableSpace) -> FloatIntrinsicWidthCalculator {
+    FloatIntrinsicWidthCalculator {
+        available_width
+        side_sums: [0.0, 0.0]
+        contribution: 0.0
+        widest: 0.0
+    }
+}
+
+/// Add a float to the intrinsic width calculation.
+pub fn FloatIntrinsicWidthCalculator.add_float(
+    mut calc: FloatIntrinsicWidthCalculator,
+    width: f32,
+    direction: FloatDirection,
+    clear: Clear,
+) {
+    match calc.available_width {
+        .Definite(_) | .MaxContent => {
+            if clear is .Left | .Both {
+                calc.side_sums[0] = 0.0
+            }
+            if clear is .Right | .Both {
+                calc.side_sums[1] = 0.0
+            }
+            let slot = float_dir_slot(direction)
+            calc.side_sums[slot] += width
+            calc.contribution = f32_max(calc.contribution, calc.side_sums[0] + calc.side_sums[1])
+        }
+        .MinContent => {
+            calc.contribution = f32_max(calc.contribution, width)
+        }
+    }
+    calc.widest = f32_max(calc.widest, width)
+}
+
+/// Get the computed float contribution to intrinsic width.
+pub fn FloatIntrinsicWidthCalculator.result(calc: FloatIntrinsicWidthCalculator) -> f32 {
+    match calc.available_width {
+        .Definite(avail_w) => f32_max(f32_min(calc.contribution, avail_w), calc.widest)
+        _ => calc.contribution
+    }
+}

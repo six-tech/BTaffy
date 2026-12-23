@@ -1,0 +1,1081 @@
+namespace taffy
+
+// ===========================================================================
+// Geometry unit tests
+// ===========================================================================
+
+test "geometry: AbsoluteAxis and AbstractAxis" {
+    assert AbsoluteAxis.Horizontal.other_axis() == AbsoluteAxis.Vertical
+    assert AbsoluteAxis.Vertical.other_axis() == AbsoluteAxis.Horizontal
+    assert AbsoluteAxis.Horizontal.as_abstract_naive() == AbstractAxis.Inline
+    assert AbsoluteAxis.Vertical.as_abstract_naive() == AbstractAxis.Block
+
+    assert AbstractAxis.Inline.other() == AbstractAxis.Block
+    assert AbstractAxis.Block.other() == AbstractAxis.Inline
+    assert AbstractAxis.Inline.as_abs_naive() == AbsoluteAxis.Horizontal
+    assert AbstractAxis.Block.as_abs_naive() == AbsoluteAxis.Vertical
+
+    let axes = InBothAbsAxis { horizontal: 10u32, vertical: 20u32 }
+    assert axes.get(.Horizontal) == 10
+    assert axes.get(.Vertical) == 20
+    axes.set(.Horizontal, 30)
+    assert axes.get(.Horizontal) == 30
+    let doubled = axes.map { x => x * 2 }
+    assert doubled.horizontal == 60 && doubled.vertical == 40
+}
+
+test "geometry: Point operations" {
+    let p = Point { x: 3.0f32, y: 4.0f32 }
+    let q = Point { x: 1.0f32, y: 2.0f32 }
+    assert p.add(q) == Point { x: 4.0, y: 6.0 }
+    assert p.sub(q) == Point { x: 2.0, y: 2.0 }
+    assert p.mul(q) == Point { x: 3.0, y: 8.0 }
+    assert p.transpose() == Point { x: 4.0, y: 3.0 }
+    assert p.get(.Inline) == 3.0 && p.get(.Block) == 4.0
+    assert p.get_abs(.Horizontal) == 3.0 && p.get_abs(.Vertical) == 4.0
+    assert p.main(.Row) == 3.0 && p.cross(.Row) == 4.0
+    assert p.main(.Column) == 4.0 && p.cross(.Column) == 3.0
+    assert p.to_size() == Size { width: 3.0, height: 4.0 }
+    assert Point.zero() == Point { x: 0.0, y: 0.0 }
+    assert Point.none() == Point { x: .None, y: .None }
+
+    let m = p
+    m.set(.Block, 9.0)
+    assert m.y == 9.0
+}
+
+test "geometry: Size operations" {
+    let s1 = Size { width: 10.0f32, height: 20.0f32 }
+    let s2 = Size { width: 3.0f32, height: 4.0f32 }
+    assert s1.add(s2) == Size { width: 13.0, height: 24.0 }
+    assert s1.sub(s2) == Size { width: 7.0, height: 16.0 }
+    assert s1.mul(s2) == Size { width: 30.0, height: 80.0 }
+    assert s1.f32_max(Size { width: 15.0, height: 5.0 }) == Size { width: 15.0, height: 20.0 }
+    assert s1.f32_min(Size { width: 15.0, height: 5.0 }) == Size { width: 10.0, height: 5.0 }
+    assert s1.has_non_zero_area()
+    assert !Size.zero().has_non_zero_area()
+    assert s1.transpose() == Size { width: 20.0, height: 10.0 }
+    assert s1.get_abs(.Horizontal) == 10.0 && s1.get_abs(.Vertical) == 20.0
+    assert s1.get(.Inline) == 10.0 && s1.get(.Block) == 20.0
+    assert s1.main(.Row) == 10.0 && s1.cross(.Row) == 20.0
+    assert s1.main(.Column) == 20.0 && s1.cross(.Column) == 10.0
+    assert s1.with_main(.Row, 99.0) == Size { width: 99.0, height: 20.0 }
+    assert s1.with_cross(.Row, 88.0) == Size { width: 10.0, height: 88.0 }
+    assert s1.map_main(.Column, { v => v + 1.0 }) == Size { width: 10.0, height: 21.0 }
+    assert s1.map_cross(.Column, { v => v + 1.0 }) == Size { width: 11.0, height: 20.0 }
+    assert s1.zip_map(s2, { a, b => a + b }) == Size { width: 13.0, height: 24.0 }
+
+    let opt_w: Size<Option<f32>> = Size { width: .Some(100.0), height: .None }
+    assert opt_w.maybe_apply_aspect_ratio(.Some(2.0)) == Size.new_opt(100.0, 50.0)
+    let opt_h: Size<Option<f32>> = Size { width: .None, height: .Some(50.0) }
+    assert opt_h.maybe_apply_aspect_ratio(.Some(2.0)) == Size.new_opt(100.0, 50.0)
+    assert opt_w.maybe_apply_aspect_ratio(.None) == opt_w
+    assert Size.new_opt(10.0, 20.0).both_axis_defined()
+    assert Size.new_opt(10.0, 20.0).is_defined()
+    assert !opt_w.both_axis_defined()
+    assert opt_w.unwrap_or(Size { width: 1.0, height: 2.0 }) == Size { width: 100.0, height: 2.0 }
+    assert opt_w.or(opt_h) == Size.new_opt(100.0, 50.0)
+    assert Size.from_cross(.Row, .Some(5.0)) == Size { width: .None, height: .Some(5.0) }
+    assert Size.from_cross(.Column, .Some(5.0)) == Size { width: .Some(5.0), height: .None }
+}
+
+test "geometry: Rect, Line, FloatInsets" {
+    let r = Rect.new(1.0, 2.0, 3.0, 4.0)
+    assert r.horizontal_axis_sum() == 3.0
+    assert r.vertical_axis_sum() == 7.0
+    assert r.sum_axes() == Size { width: 3.0, height: 7.0 }
+    assert r.grid_axis_sum(.Horizontal) == 3.0
+    assert r.grid_axis_sum(.Vertical) == 7.0
+    assert r.main_axis_sum(.Row) == 3.0
+    assert r.cross_axis_sum(.Row) == 7.0
+    assert r.main_axis_sum(.Column) == 7.0
+    assert r.cross_axis_sum(.Column) == 3.0
+    assert r.main_start(.Row) == 1.0 && r.main_end(.Row) == 2.0
+    assert r.cross_start(.Row) == 3.0 && r.cross_end(.Row) == 4.0
+    assert r.main_start(.Column) == 3.0 && r.main_end(.Column) == 4.0
+    assert r.cross_start(.Column) == 1.0 && r.cross_end(.Column) == 2.0
+    assert r.transpose() == Rect.new(3.0, 4.0, 1.0, 2.0)
+    assert r.horizontal_components() == Line { start: 1.0, end: 2.0 }
+    assert r.vertical_components() == Line { start: 3.0, end: 4.0 }
+    assert r.horizontal_components().sum() == 3.0
+    assert r.zip_size(Size { width: 10.0f32, height: 100.0f32 }, { side, dim => side * dim }) == Rect.new(10.0, 20.0, 300.0, 400.0)
+
+    let u = r.union(Rect.new(-5.0, 1.0, 10.0, 20.0))
+    assert u == Rect.new(-5.0, 2.0, 3.0, 20.0)
+
+    let fi = FloatInsets.new(5.0, 10.0)
+    assert fi.sum() == 15.0
+    assert fi.max(FloatInsets.new(8.0, 2.0)) == FloatInsets.new(8.0, 10.0)
+    assert fi.add(FloatInsets.new(1.0, 2.0)) == FloatInsets.new(6.0, 12.0)
+}
+
+// ===========================================================================
+// Util math unit tests (ported from src/util/math.rs)
+// ===========================================================================
+
+test "util math: f32 helpers and NaN semantics" {
+    assert f32_min(3.0, 5.0) == 3.0
+    assert f32_max(3.0, 5.0) == 5.0
+    assert f32_min(std.f32.NAN, 5.0) == 5.0
+    assert f32_min(5.0, std.f32.NAN) == 5.0
+    assert f32_max(std.f32.NAN, 5.0) == 5.0
+    assert f32_max(5.0, std.f32.NAN) == 5.0
+    assert f32_is_nan(std.f32.NAN)
+    assert !f32_is_finite(std.f32.NAN)
+    assert !f32_is_finite(std.f32.INFINITY)
+    assert f32_is_finite(42.0)
+    assert f32_abs(-3.5) == 3.5
+    assert f32_floor(2.9) == 2.0
+    assert f32_ceil(2.1) == 3.0
+    // Taffy sys::round is floor(x + 0.5)
+    assert f32_round(2.5) == 3.0
+    assert f32_round(2.4) == 2.0
+    assert f32_round(-0.5) == 0.0
+    assert f32_round(-1.6) == -2.0
+    assert f32_is_sign_negative(-0.0)
+    assert f32_is_sign_positive(0.0)
+}
+
+test "util math: lhs Option<f32> rhs Option<f32>" {
+    assert maybe_min(.Some(3.0), .Some(5.0)) == .Some(3.0)
+    assert maybe_min(.Some(5.0), .Some(3.0)) == .Some(3.0)
+    assert maybe_min(.Some(3.0), .None) == .Some(3.0)
+    assert maybe_min(.None, .Some(3.0)) == .None
+    assert maybe_min(.None, .None) == .None
+
+    assert maybe_max(.Some(3.0), .Some(5.0)) == .Some(5.0)
+    assert maybe_max(.Some(5.0), .Some(3.0)) == .Some(5.0)
+    assert maybe_max(.Some(3.0), .None) == .Some(3.0)
+    assert maybe_max(.None, .Some(3.0)) == .None
+    assert maybe_max(.None, .None) == .None
+
+    assert maybe_add(.Some(3.0), .Some(5.0)) == .Some(8.0)
+    assert maybe_add(.Some(5.0), .Some(3.0)) == .Some(8.0)
+    assert maybe_add(.Some(3.0), .None) == .Some(3.0)
+    assert maybe_add(.None, .Some(3.0)) == .None
+    assert maybe_add(.None, .None) == .None
+
+    assert maybe_sub(.Some(3.0), .Some(5.0)) == .Some(-2.0)
+    assert maybe_sub(.Some(5.0), .Some(3.0)) == .Some(2.0)
+    assert maybe_sub(.Some(3.0), .None) == .Some(3.0)
+    assert maybe_sub(.None, .Some(3.0)) == .None
+    assert maybe_sub(.None, .None) == .None
+
+    assert maybe_clamp(.Some(10.0), .Some(2.0), .Some(5.0)) == .Some(5.0)
+    assert maybe_clamp(.Some(1.0), .Some(2.0), .Some(5.0)) == .Some(2.0)
+    assert maybe_clamp(.Some(10.0), .Some(8.0), .Some(5.0)) == .Some(8.0)
+    assert maybe_clamp(.None, .Some(2.0), .Some(5.0)) == .None
+}
+
+test "util math: lhs Option<f32> rhs f32" {
+    assert opt_maybe_min_f32(.Some(3.0), 5.0) == .Some(3.0)
+    assert opt_maybe_min_f32(.Some(5.0), 3.0) == .Some(3.0)
+    assert opt_maybe_min_f32(.None, 3.0) == .None
+
+    assert opt_maybe_max_f32(.Some(3.0), 5.0) == .Some(5.0)
+    assert opt_maybe_max_f32(.Some(5.0), 3.0) == .Some(5.0)
+    assert opt_maybe_max_f32(.None, 3.0) == .None
+
+    assert opt_maybe_add_f32(.Some(3.0), 5.0) == .Some(8.0)
+    assert opt_maybe_add_f32(.Some(5.0), 3.0) == .Some(8.0)
+    assert opt_maybe_add_f32(.None, 3.0) == .None
+
+    assert opt_maybe_sub_f32(.Some(3.0), 5.0) == .Some(-2.0)
+    assert opt_maybe_sub_f32(.Some(5.0), 3.0) == .Some(2.0)
+    assert opt_maybe_sub_f32(.None, 3.0) == .None
+}
+
+test "util math: lhs f32 rhs Option<f32>" {
+    assert f32_maybe_min(3.0, .Some(5.0)) == 3.0
+    assert f32_maybe_min(5.0, .Some(3.0)) == 3.0
+    assert f32_maybe_min(3.0, .None) == 3.0
+
+    assert f32_maybe_max(3.0, .Some(5.0)) == 5.0
+    assert f32_maybe_max(5.0, .Some(3.0)) == 5.0
+    assert f32_maybe_max(3.0, .None) == 3.0
+
+    assert f32_maybe_add(3.0, .Some(5.0)) == 8.0
+    assert f32_maybe_add(5.0, .Some(3.0)) == 8.0
+    assert f32_maybe_add(3.0, .None) == 3.0
+
+    assert f32_maybe_sub(3.0, .Some(5.0)) == -2.0
+    assert f32_maybe_sub(5.0, .Some(3.0)) == 2.0
+    assert f32_maybe_sub(3.0, .None) == 3.0
+}
+
+test "util math: AvailableSpace MaybeMath" {
+    assert AvailableSpace.Definite(10.0).maybe_min_f32(5.0) == .Definite(5.0)
+    assert AvailableSpace.MaxContent.maybe_min_f32(5.0) == .Definite(5.0)
+    assert AvailableSpace.MinContent.maybe_min(.Some(5.0)) == .Definite(5.0)
+    assert AvailableSpace.MinContent.maybe_min(.None) == .MinContent
+    assert AvailableSpace.MaxContent.maybe_max_f32(5.0) == .MaxContent
+    assert AvailableSpace.Definite(10.0).maybe_add(.Some(5.0)) == .Definite(15.0)
+    assert AvailableSpace.Definite(10.0).maybe_sub(.Some(3.0)) == .Definite(7.0)
+    assert AvailableSpace.MaxContent.compute_free_space(10.0) == std.f32.INFINITY
+    assert AvailableSpace.MinContent.compute_free_space(10.0) == 0.0
+    assert AvailableSpace.Definite(50.0).compute_free_space(10.0) == 40.0
+}
+
+// ===========================================================================
+// Util resolve unit tests (ported from src/util/resolve.rs)
+// ===========================================================================
+
+priv fn dummy_calc(_h: CalcHandle, _basis: f32) -> f32 {
+    42.42
+}
+
+test "resolve: calc indefinite basis" {
+    let handle = CalcHandle.from_index(0)
+    let lp = LengthPercentage.calc(handle)
+    let lpa = LengthPercentageAuto.calc(handle)
+    assert lp.maybe_resolve(.None, { _, basis => 100.0 + 0.1 * basis }) == .None
+    assert lpa.maybe_resolve(.None, { _, basis => 100.0 + 0.1 * basis }) == .None
+    assert lp.resolve_or_zero(.None, { _, basis => 100.0 + 0.1 * basis }) == 100.0
+    assert lpa.resolve_or_zero(.None, { _, basis => 100.0 + 0.1 * basis }) == 100.0
+    assert LengthPercentage.percent(0.1).resolve_or_zero(.None, { _, basis => 100.0 + 0.1 * basis }) == 0.0
+    assert LengthPercentageAuto.percent(0.1).resolve_or_zero(.None, { _, basis => 100.0 + 0.1 * basis }) == 0.0
+}
+
+test "resolve: maybe_resolve Dimension" {
+    // Auto
+    assert Dimension.auto().maybe_resolve(.None, dummy_calc) == .None
+    assert Dimension.auto().maybe_resolve(.Some(5.0), dummy_calc) == .None
+    assert Dimension.auto().maybe_resolve(.Some(-5.0), dummy_calc) == .None
+    assert Dimension.auto().maybe_resolve(.Some(0.0), dummy_calc) == .None
+
+    // Length
+    assert Dimension.length(1.0).maybe_resolve(.None, dummy_calc) == .Some(1.0)
+    assert Dimension.length(1.0).maybe_resolve(.Some(5.0), dummy_calc) == .Some(1.0)
+    assert Dimension.length(1.0).maybe_resolve(.Some(-5.0), dummy_calc) == .Some(1.0)
+    assert Dimension.length(1.0).maybe_resolve(.Some(0.0), dummy_calc) == .Some(1.0)
+
+    // Percent
+    assert Dimension.percent(1.0).maybe_resolve(.None, dummy_calc) == .None
+    assert Dimension.percent(1.0).maybe_resolve(.Some(5.0), dummy_calc) == .Some(5.0)
+    assert Dimension.percent(1.0).maybe_resolve(.Some(-5.0), dummy_calc) == .Some(-5.0)
+    assert Dimension.percent(1.0).maybe_resolve(.Some(50.0), dummy_calc) == .Some(50.0)
+}
+
+test "resolve: maybe_resolve Size<Dimension>" {
+    assert size_dim_maybe_resolve(Size.auto_dim(), Size.none(), dummy_calc) == Size.none()
+    assert size_dim_maybe_resolve(Size.auto_dim(), Size.new_opt(5.0, 5.0), dummy_calc) == Size.none()
+    assert size_dim_maybe_resolve(Size.auto_dim(), Size.new_opt(-5.0, -5.0), dummy_calc) == Size.none()
+    assert size_dim_maybe_resolve(Size.auto_dim(), Size.new_opt(0.0, 0.0), dummy_calc) == Size.none()
+
+    let len5 = Size.from_lengths(5.0, 5.0)
+    assert size_dim_maybe_resolve(len5, Size.none(), dummy_calc) == Size.new_opt(5.0, 5.0)
+    assert size_dim_maybe_resolve(len5, Size.new_opt(5.0, 5.0), dummy_calc) == Size.new_opt(5.0, 5.0)
+    assert size_dim_maybe_resolve(len5, Size.new_opt(-5.0, -5.0), dummy_calc) == Size.new_opt(5.0, 5.0)
+    assert size_dim_maybe_resolve(len5, Size.new_opt(0.0, 0.0), dummy_calc) == Size.new_opt(5.0, 5.0)
+
+    let pct5 = Size.from_percent(5.0, 5.0)
+    assert size_dim_maybe_resolve(pct5, Size.none(), dummy_calc) == Size.none()
+    assert size_dim_maybe_resolve(pct5, Size.new_opt(5.0, 5.0), dummy_calc) == Size.new_opt(25.0, 25.0)
+    assert size_dim_maybe_resolve(pct5, Size.new_opt(-5.0, -5.0), dummy_calc) == Size.new_opt(-25.0, -25.0)
+    assert size_dim_maybe_resolve(pct5, Size.new_opt(0.0, 0.0), dummy_calc) == Size.new_opt(0.0, 0.0)
+}
+
+test "resolve: resolve_or_zero Dimension" {
+    assert Dimension.auto().resolve_or_zero(.None, dummy_calc) == 0.0
+    assert Dimension.auto().resolve_or_zero(.Some(5.0), dummy_calc) == 0.0
+    assert Dimension.auto().resolve_or_zero(.Some(-5.0), dummy_calc) == 0.0
+    assert Dimension.auto().resolve_or_zero(.Some(0.0), dummy_calc) == 0.0
+
+    assert Dimension.length(5.0).resolve_or_zero(.None, dummy_calc) == 5.0
+    assert Dimension.length(5.0).resolve_or_zero(.Some(5.0), dummy_calc) == 5.0
+    assert Dimension.length(5.0).resolve_or_zero(.Some(-5.0), dummy_calc) == 5.0
+    assert Dimension.length(5.0).resolve_or_zero(.Some(0.0), dummy_calc) == 5.0
+
+    assert Dimension.percent(5.0).resolve_or_zero(.None, dummy_calc) == 0.0
+    assert Dimension.percent(5.0).resolve_or_zero(.Some(5.0), dummy_calc) == 25.0
+    assert Dimension.percent(5.0).resolve_or_zero(.Some(-5.0), dummy_calc) == -25.0
+    assert Dimension.percent(5.0).resolve_or_zero(.Some(0.0), dummy_calc) == 0.0
+}
+
+test "resolve: resolve_or_zero Rect<Dimension> via Size and Option" {
+    assert rect_dim_resolve_or_zero_size(Rect.auto_dim(), Size.none(), dummy_calc) == Rect.zero()
+    assert rect_dim_resolve_or_zero_size(Rect.auto_dim(), Size.new_opt(5.0, 5.0), dummy_calc) == Rect.zero()
+    assert rect_dim_resolve_or_zero_size(Rect.auto_dim(), Size.new_opt(-5.0, -5.0), dummy_calc) == Rect.zero()
+    assert rect_dim_resolve_or_zero_size(Rect.auto_dim(), Size.new_opt(0.0, 0.0), dummy_calc) == Rect.zero()
+
+    let rlen = Rect.from_length_dim(5.0, 5.0, 5.0, 5.0)
+    assert rect_dim_resolve_or_zero_size(rlen, Size.none(), dummy_calc) == Rect.new(5.0, 5.0, 5.0, 5.0)
+    assert rect_dim_resolve_or_zero_size(rlen, Size.new_opt(5.0, 5.0), dummy_calc) == Rect.new(5.0, 5.0, 5.0, 5.0)
+    assert rect_dim_resolve_or_zero_size(rlen, Size.new_opt(-5.0, -5.0), dummy_calc) == Rect.new(5.0, 5.0, 5.0, 5.0)
+    assert rect_dim_resolve_or_zero_size(rlen, Size.new_opt(0.0, 0.0), dummy_calc) == Rect.new(5.0, 5.0, 5.0, 5.0)
+
+    let rpct = Rect.from_percent_dim(5.0, 5.0, 5.0, 5.0)
+    assert rect_dim_resolve_or_zero_size(rpct, Size.none(), dummy_calc) == Rect.zero()
+    assert rect_dim_resolve_or_zero_size(rpct, Size.new_opt(5.0, 5.0), dummy_calc) == Rect.new(25.0, 25.0, 25.0, 25.0)
+    assert rect_dim_resolve_or_zero_size(rpct, Size.new_opt(-5.0, -5.0), dummy_calc) == Rect.new(-25.0, -25.0, -25.0, -25.0)
+    assert rect_dim_resolve_or_zero_size(rpct, Size.new_opt(0.0, 0.0), dummy_calc) == Rect.zero()
+
+    assert rect_dim_resolve_or_zero_opt(Rect.auto_dim(), .None, dummy_calc) == Rect.zero()
+    assert rect_dim_resolve_or_zero_opt(Rect.auto_dim(), .Some(5.0), dummy_calc) == Rect.zero()
+    assert rect_dim_resolve_or_zero_opt(rlen, .None, dummy_calc) == Rect.new(5.0, 5.0, 5.0, 5.0)
+    assert rect_dim_resolve_or_zero_opt(rpct, .None, dummy_calc) == Rect.zero()
+    assert rect_dim_resolve_or_zero_opt(rpct, .Some(5.0), dummy_calc) == Rect.new(25.0, 25.0, 25.0, 25.0)
+    assert rect_dim_resolve_or_zero_opt(rpct, .Some(-5.0), dummy_calc) == Rect.new(-25.0, -25.0, -25.0, -25.0)
+    assert rect_dim_resolve_or_zero_opt(rpct, .Some(0.0), dummy_calc) == Rect.zero()
+}
+
+// ===========================================================================
+// CompactLength & CalcPool unit tests (ported from src/style/compact_length.rs)
+// ===========================================================================
+
+test "compact_length: tags are unique and fit in a byte" {
+    let non_pct: [u64; 9] = [
+        COMPACT_LENGTH_TAG
+        COMPACT_AUTO_TAG
+        COMPACT_FR_TAG
+        COMPACT_MIN_CONTENT_TAG
+        COMPACT_MAX_CONTENT_TAG
+        COMPACT_FIT_CONTENT_PX_TAG
+        COMPACT_FIT_CONTENT_KEYWORD_TAG
+        COMPACT_STRETCH_TAG
+        COMPACT_CONTENT_TAG
+    ]
+    let pct: [u64; 2] = [COMPACT_PERCENT_TAG, COMPACT_FIT_CONTENT_PERCENT_TAG]
+    let all: Vec<u64> = []
+    for t in non_pct { all.push(t) }
+    for t in pct { all.push(t) }
+    all.push(COMPACT_CALC_TAG)
+    all.push(COMPACT_FIT_CONTENT_CALC_TAG)
+
+    for t in all {
+        assert t <= 0xFF
+    }
+    all.sort()
+    for i in 1..all.len() {
+        assert all[i] != all[i - 1]
+    }
+    assert all.len() == 13
+}
+
+test "compact_length: bit masks and predicates" {
+    let non_pct: [u64; 9] = [
+        COMPACT_LENGTH_TAG
+        COMPACT_AUTO_TAG
+        COMPACT_FR_TAG
+        COMPACT_MIN_CONTENT_TAG
+        COMPACT_MAX_CONTENT_TAG
+        COMPACT_FIT_CONTENT_PX_TAG
+        COMPACT_FIT_CONTENT_KEYWORD_TAG
+        COMPACT_STRETCH_TAG
+        COMPACT_CONTENT_TAG
+    ]
+    let pct: [u64; 2] = [COMPACT_PERCENT_TAG, COMPACT_FIT_CONTENT_PERCENT_TAG]
+
+    for t in non_pct {
+        assert (t & COMPACT_NON_POINTER_BIT) != 0
+        assert (t & COMPACT_PERCENTAGE_BIT) == 0
+    }
+    for t in pct {
+        assert (t & COMPACT_NON_POINTER_BIT) != 0
+        assert (t & COMPACT_PERCENTAGE_BIT) != 0
+    }
+    assert (COMPACT_CALC_TAG & COMPACT_NON_POINTER_BIT) == 0
+    assert (COMPACT_CALC_TAG & COMPACT_KEYWORD_BIT) == 0
+    assert (COMPACT_CALC_TAG & COMPACT_PERCENTAGE_BIT) != 0
+    assert (COMPACT_FIT_CONTENT_CALC_TAG & COMPACT_NON_POINTER_BIT) == 0
+    assert (COMPACT_FIT_CONTENT_CALC_TAG & COMPACT_KEYWORD_BIT) != 0
+    assert (COMPACT_FIT_CONTENT_CALC_TAG & COMPACT_PERCENTAGE_BIT) != 0
+
+    let all_non_ptr: Vec<u64> = []
+    for t in non_pct { all_non_ptr.push(t) }
+    for t in pct { all_non_ptr.push(t) }
+
+    for t in all_non_ptr {
+        let value = CompactLength.from_raw_tag(t)
+        let is_plain = t == COMPACT_LENGTH_TAG || t == COMPACT_PERCENT_TAG
+        assert ((t & COMPACT_KEYWORD_BIT) == 0) == is_plain
+        assert value.is_length_or_percentage() == is_plain
+        let is_sk = t == COMPACT_MIN_CONTENT_TAG || t == COMPACT_MAX_CONTENT_TAG || t == COMPACT_FIT_CONTENT_KEYWORD_TAG || t == COMPACT_FIT_CONTENT_PX_TAG || t == COMPACT_FIT_CONTENT_PERCENT_TAG || t == COMPACT_STRETCH_TAG
+        assert value.is_sizing_keyword() == is_sk
+    }
+
+    assert !CompactLength.length(10.0).uses_percentage()
+    assert !CompactLength.auto().uses_percentage()
+    assert !CompactLength.fr(1.0).uses_percentage()
+    assert !CompactLength.min_content().uses_percentage()
+    assert !CompactLength.max_content().uses_percentage()
+    assert !CompactLength.fit_content_px(10.0).uses_percentage()
+    assert !CompactLength.fit_content_keyword().uses_percentage()
+    assert !CompactLength.stretch().uses_percentage()
+    assert !CompactLength.content().uses_percentage()
+    assert CompactLength.percent(0.5).uses_percentage()
+    assert CompactLength.fit_content_percent(0.5).uses_percentage()
+}
+
+test "compact_length: calc and fit_content_calc handles and 64-bit round-trip" {
+    let bits: u64 = (0xDEAD_BEEFu64 << 32) | (0x1234_5678u64 << 3)
+    let handle = CalcHandle.from_bits(bits)
+    assert handle.to_bits() == bits
+
+    let c = CompactLength.calc(handle)
+    assert c.is_plain_calc()
+    assert c.has_calc()
+    assert !c.is_fit_content_calc()
+    assert !c.is_fit_content()
+    assert !c.is_sizing_keyword()
+    assert c.uses_percentage()
+    assert !c.is_length_or_percentage()
+    assert !c.is_auto()
+    assert !c.is_intrinsic()
+    assert c.calc_value() == handle
+    assert c.calc_value().to_bits() == bits
+
+    let fc = CompactLength.fit_content_calc(handle)
+    assert fc.is_fit_content_calc()
+    assert fc.has_calc()
+    assert !fc.is_plain_calc()
+    assert fc.is_fit_content()
+    assert fc.is_sizing_keyword()
+    assert fc.is_intrinsic()
+    assert fc.is_max_or_fit_content()
+    assert fc.is_max_content_alike()
+    assert fc.uses_percentage()
+    assert !fc.is_length_or_percentage()
+    assert fc.calc_value() == handle
+    assert fc.calc_value().to_bits() == bits
+
+    // Serialized round-trip
+    let len = CompactLength.length(12.5)
+    let expected: u64 = (COMPACT_LENGTH_TAG << 32) | 12.5f32.to_bits().to_u64()
+    assert len.serialized() == expected
+    assert CompactLength.from_serialized(expected) == len
+}
+
+test "compact_length: CalcPool linear and nested expressions" {
+    let pool = CalcPool.new()
+    // Linear: 10% + 100px
+    let h_lin = pool.push_linear(100.0, 0.1)
+    assert pool.eval(h_lin, 300.0) == 130.0
+    assert pool.eval(h_lin, 0.0) == 100.0
+
+    // Nested: clamp(20px, (50% - 10px) * 2 / 4, min(100px, max(40px, 25%)))
+    let n_50pct = pool.push_op(.Percent(0.5))
+    let n_10px = pool.push_op(.Px(10.0))
+    let n_sub = pool.push_op(.Sub { lhs: n_50pct, rhs: n_10px })
+    let n_2 = pool.push_op(.Number(2.0))
+    let n_mul = pool.push_op(.Mul { lhs: n_sub, rhs: n_2 })
+    let n_4 = pool.push_op(.Number(4.0))
+    let n_div = pool.push_op(.Div { lhs: n_mul, rhs: n_4 })
+
+    let n_20px = pool.push_op(.Px(20.0))
+    let n_100px = pool.push_op(.Px(100.0))
+    let n_40px = pool.push_op(.Px(40.0))
+    let n_25pct = pool.push_op(.Percent(0.25))
+    let n_max = pool.push_op(.Max { lhs: n_40px, rhs: n_25pct })
+    let n_min = pool.push_op(.Min { lhs: n_100px, rhs: n_max })
+    let h_clamp = pool.push(.Clamp { lo: n_20px, val: n_div, hi: n_min })
+
+    // basis = 200 -> (100 - 10) * 2 / 4 = 45; max(40, 50) = 50; min(100, 50) = 50; clamp(20, 45, 50) = 45
+    assert pool.eval(h_clamp, 200.0) == 45.0
+    // basis = 40 -> (20 - 10) * 2 / 4 = 5; clamp(20, 5, 40) = 20
+    assert pool.eval(h_clamp, 40.0) == 20.0
+    // basis = 1000 -> (500 - 10) * 2 / 4 = 245; min(100, 250) = 100; clamp(20, 245, 100) = 100
+    assert pool.eval(h_clamp, 1000.0) == 100.0
+
+    let n_neg = pool.push(.Neg(n_10px))
+    assert pool.eval(n_neg, 0.0) == -10.0
+}
+
+// ===========================================================================
+// Dimension expand unit tests (ported from src/style/dimension.rs)
+// ===========================================================================
+
+test "dimension: LengthPercentage, LengthPercentageAuto, Dimension expand round-trips" {
+    let lp_cases: [LengthPercentage; 3] = [
+        LengthPercentage.length(12.0)
+        LengthPercentage.percent(0.5)
+        LengthPercentage.zero()
+    ]
+    for v in lp_cases {
+        assert LengthPercentage.from_expanded(v.expand()) == v
+    }
+    assert LengthPercentage.length(3.0).expand() == .Length(3.0)
+    assert LengthPercentage.percent(0.25).expand() == .Percent(0.25)
+
+    let lpa_cases: [LengthPercentageAuto; 3] = [
+        LengthPercentageAuto.length(12.0)
+        LengthPercentageAuto.percent(0.5)
+        LengthPercentageAuto.auto()
+    ]
+    for v in lpa_cases {
+        assert LengthPercentageAuto.from_expanded(v.expand()) == v
+    }
+    assert LengthPercentageAuto.auto().expand() == .Auto
+
+    let dim_cases: [Dimension; 10] = [
+        Dimension.length(12.0)
+        Dimension.percent(0.5)
+        Dimension.auto()
+        Dimension.min_content()
+        Dimension.max_content()
+        Dimension.fit_content_px(30.0)
+        Dimension.fit_content_percent(0.75)
+        Dimension.fit_content()
+        Dimension.stretch()
+        Dimension.content()
+    ]
+    for v in dim_cases {
+        assert Dimension.from_expanded(v.expand()) == v
+    }
+    assert Dimension.fit_content_px(30.0).expand() == .FitContentPx(30.0)
+    assert Dimension.content().expand() == .Content
+
+    // Calc round-trips
+    let h = CalcHandle.from_index(7)
+    assert LengthPercentage.calc(h).expand() == .Calc(h)
+    assert LengthPercentage.from_expanded(.Calc(h)) == LengthPercentage.calc(h)
+    assert Dimension.calc(h).expand() == .Calc(h)
+    assert Dimension.fit_content_calc(h).expand() == .FitContentCalc(h)
+    assert Dimension.from_expanded(.FitContentCalc(h)) == Dimension.fit_content_calc(h)
+    assert LengthPercentageAuto.calc(h).expand() == .Calc(h)
+}
+
+// ===========================================================================
+// Alignment unit tests (ported from src/style/alignment.rs)
+// ===========================================================================
+
+test "alignment: AlignItems safety, keyword, default, self-relative" {
+    assert AlignItems.safe_start().is_safe()
+    assert AlignItems.safe_end().is_safe()
+    assert AlignItems.safe_flex_start().is_safe()
+    assert AlignItems.safe_flex_end().is_safe()
+    assert AlignItems.safe_center().is_safe()
+    assert AlignItems.safe_self_start().is_safe()
+    assert AlignItems.safe_self_end().is_safe()
+    assert !AlignItems.start().is_safe()
+    assert !AlignItems.end().is_safe()
+    assert !AlignItems.flex_start().is_safe()
+    assert !AlignItems.flex_end().is_safe()
+    assert !AlignItems.center().is_safe()
+    assert !AlignItems.baseline().is_safe()
+    assert !AlignItems.stretch().is_safe()
+    assert !AlignItems.self_start().is_safe()
+    assert !AlignItems.self_end().is_safe()
+    assert !AlignItems.normal().is_safe()
+
+    assert AlignItems.safe_start().get_keyword() == .Start
+    assert AlignItems.safe_end().get_keyword() == .End
+    assert AlignItems.safe_flex_start().get_keyword() == .FlexStart
+    assert AlignItems.safe_flex_end().get_keyword() == .FlexEnd
+    assert AlignItems.safe_center().get_keyword() == .Center
+    assert AlignItems.safe_self_start().get_keyword() == .SelfStart
+    assert AlignItems.safe_self_end().get_keyword() == .SelfEnd
+    assert AlignItems.stretch().is_stretch_or_normal()
+    assert AlignItems.normal().is_stretch_or_normal()
+    assert !AlignItems.center().is_stretch_or_normal()
+    assert AlignItems.default() == ALIGN_ITEMS_NORMAL
+
+    // Inline axis self-relative resolution
+    assert AlignItems.self_start().resolve_self_relative(.Ltr, .Ltr, true) == ALIGN_ITEMS_START
+    assert AlignItems.self_end().resolve_self_relative(.Ltr, .Ltr, true) == ALIGN_ITEMS_END
+    assert AlignItems.self_start().resolve_self_relative(.Rtl, .Rtl, true) == ALIGN_ITEMS_START
+    assert AlignItems.self_end().resolve_self_relative(.Rtl, .Rtl, true) == ALIGN_ITEMS_END
+    assert AlignItems.self_start().resolve_self_relative(.Ltr, .Rtl, true) == ALIGN_ITEMS_END
+    assert AlignItems.self_end().resolve_self_relative(.Ltr, .Rtl, true) == ALIGN_ITEMS_START
+    assert AlignItems.self_start().resolve_self_relative(.Rtl, .Ltr, true) == ALIGN_ITEMS_END
+    assert AlignItems.self_end().resolve_self_relative(.Rtl, .Ltr, true) == ALIGN_ITEMS_START
+    assert AlignItems.safe_self_start().resolve_self_relative(.Ltr, .Rtl, true) == ALIGN_ITEMS_SAFE_END
+    assert AlignItems.start().resolve_self_relative(.Ltr, .Rtl, true) == ALIGN_ITEMS_START
+    assert AlignItems.flex_end().resolve_self_relative(.Ltr, .Rtl, true) == ALIGN_ITEMS_FLEX_END
+    assert AlignItems.normal().resolve_self_relative(.Ltr, .Rtl, true) == ALIGN_ITEMS_NORMAL
+
+    // Block axis self-relative resolution (never flips in horizontal-tb)
+    assert AlignItems.self_start().resolve_self_relative(.Ltr, .Rtl, false) == ALIGN_ITEMS_START
+    assert AlignItems.self_end().resolve_self_relative(.Rtl, .Ltr, false) == ALIGN_ITEMS_END
+}
+
+test "alignment: AlignContent safety, keyword, reversed" {
+    assert AlignContent.safe_start().is_safe()
+    assert AlignContent.safe_center().is_safe()
+    assert !AlignContent.space_between().is_safe()
+    assert !AlignContent.stretch().is_safe()
+    assert !AlignContent.normal().is_safe()
+    assert AlignContent.default() == ALIGN_CONTENT_NORMAL
+
+    assert AlignContent.safe_start().get_keyword() == .Start
+    assert AlignContent.safe_flex_end().get_keyword() == .FlexEnd
+    assert AlignContent.safe_center().get_keyword() == .Center
+    assert AlignContent.space_between().get_keyword() == .SpaceBetween
+
+    assert AlignContentKeyword.Start.reversed() == .End
+    assert AlignContentKeyword.End.reversed() == .Start
+    assert AlignContentKeyword.FlexStart.reversed() == .FlexEnd
+    assert AlignContentKeyword.FlexEnd.reversed() == .FlexStart
+    assert AlignContentKeyword.Stretch.reversed() == .End
+    assert AlignContentKeyword.Normal.reversed() == .Normal
+    assert AlignContentKeyword.Center.reversed() == .Center
+    assert AlignContentKeyword.SpaceBetween.reversed() == .SpaceBetween
+    assert AlignContentKeyword.SpaceEvenly.reversed() == .SpaceEvenly
+    assert AlignContentKeyword.SpaceAround.reversed() == .SpaceAround
+}
+
+// ===========================================================================
+// Style types & Flex unit tests (ported from src/style/flex.rs, float.rs, mod.rs)
+// ===========================================================================
+
+test "style_types: FlexDirection and FlexWrap" {
+    assert FlexDirection.Row.is_row()
+    assert FlexDirection.RowReverse.is_row()
+    assert !FlexDirection.Column.is_row()
+    assert !FlexDirection.ColumnReverse.is_row()
+
+    assert !FlexDirection.Row.is_column()
+    assert !FlexDirection.RowReverse.is_column()
+    assert FlexDirection.Column.is_column()
+    assert FlexDirection.ColumnReverse.is_column()
+
+    assert !FlexDirection.Row.is_reverse()
+    assert FlexDirection.RowReverse.is_reverse()
+    assert !FlexDirection.Column.is_reverse()
+    assert FlexDirection.ColumnReverse.is_reverse()
+
+    assert FlexDirection.Row.main_axis() == .Horizontal
+    assert FlexDirection.Row.cross_axis() == .Vertical
+    assert FlexDirection.Column.main_axis() == .Vertical
+    assert FlexDirection.Column.cross_axis() == .Horizontal
+
+    assert !FlexWrap.NoWrap.is_multi_line()
+    assert FlexWrap.Wrap.is_multi_line()
+    assert FlexWrap.WrapReverse.is_reverse()
+    assert FlexWrap.Balance.is_balance()
+    assert FlexWrap.BalanceReverse.is_balance()
+    assert FlexWrap.BalanceReverse.is_reverse()
+}
+
+test "style_types: Display, Position, Overflow, Contain, Float" {
+    assert Display.Flex.to_str() == "FLEX"
+    assert Display.FlowRoot.to_str() == "FLOW-ROOT"
+    assert Display.GridLanes.to_str() == "GRID-LANES"
+    assert Display.None.to_str() == "NONE"
+
+    assert !Position.Static.is_positioned()
+    assert !Position.Static.is_out_of_flow()
+    assert Position.Relative.is_positioned()
+    assert !Position.Relative.is_out_of_flow()
+    assert Position.Absolute.is_positioned()
+    assert Position.Absolute.is_out_of_flow()
+    assert Position.Fixed.is_positioned()
+    assert Position.Fixed.is_out_of_flow()
+    assert Position.Sticky.is_positioned()
+    assert !Position.Sticky.is_out_of_flow()
+
+    assert CB_CLAIMS_ALL.for_position(.Absolute)
+    assert CB_CLAIMS_ALL.for_position(.Fixed)
+    assert !CB_CLAIMS_ALL.for_position(.Relative)
+    assert !CB_CLAIMS_NONE.for_position(.Absolute)
+
+    assert !Overflow.Visible.is_scroll_container()
+    assert !Overflow.Clip.is_scroll_container()
+    assert Overflow.Hidden.is_scroll_container()
+    assert Overflow.Scroll.is_scroll_container()
+    assert Overflow.Hidden.maybe_into_automatic_min_size() == .Some(0.0)
+    assert Overflow.Clip.maybe_into_automatic_min_size() == .None
+
+    assert !CONTAIN_NONE.establishes_independent_formatting_context()
+    assert CONTAIN_LAYOUT.establishes_independent_formatting_context()
+    assert CONTAIN_PAINT.establishes_independent_formatting_context()
+    assert CONTAIN_LAYOUT.suppresses_baseline()
+    assert !CONTAIN_PAINT.suppresses_baseline()
+    assert CONTAIN_CONTENT == CONTAIN_LAYOUT.union(CONTAIN_PAINT)
+
+    assert Float.Left.is_floated()
+    assert Float.Right.is_floated()
+    assert !Float.None.is_floated()
+    assert Float.Left.float_direction() == .Some(.Left)
+    assert FloatDirection.Left.opposite() == .Right
+}
+
+// ===========================================================================
+// Grid style unit tests (ported from src/style/grid.rs & style_helpers.rs)
+// ===========================================================================
+
+test "style_grid: track sizing function expand round-trips and calc" {
+    let max_cases: [MaxTrackSizingFunction; 8] = [
+        MaxTrackSizingFunction.length(12.0)
+        MaxTrackSizingFunction.percent(0.5)
+        MaxTrackSizingFunction.auto()
+        MaxTrackSizingFunction.min_content()
+        MaxTrackSizingFunction.max_content()
+        MaxTrackSizingFunction.fit_content_px(30.0)
+        MaxTrackSizingFunction.fit_content_percent(0.75)
+        MaxTrackSizingFunction.fr(2.0)
+    ]
+    for v in max_cases {
+        assert MaxTrackSizingFunction.from_expanded(v.expand()) == v
+    }
+    assert MaxTrackSizingFunction.fr(2.0).expand() == .Fr(2.0)
+    assert MaxTrackSizingFunction.fit_content_px(30.0).expand() == .FitContentPx(30.0)
+
+    let min_cases: [MinTrackSizingFunction; 5] = [
+        MinTrackSizingFunction.length(12.0)
+        MinTrackSizingFunction.percent(0.5)
+        MinTrackSizingFunction.auto()
+        MinTrackSizingFunction.min_content()
+        MinTrackSizingFunction.max_content()
+    ]
+    for v in min_cases {
+        assert MinTrackSizingFunction.from_expanded(v.expand()) == v
+    }
+    assert MinTrackSizingFunction.max_content().expand() == .MaxContent
+
+    let h = CalcHandle.from_index(3)
+    assert MaxTrackSizingFunction.calc(h).expand() == .Calc(h)
+    assert MaxTrackSizingFunction.fit_content_calc(h).expand() == .FitContentCalc(h)
+    assert MaxTrackSizingFunction.from_expanded(.FitContentCalc(h)) == MaxTrackSizingFunction.fit_content_calc(h)
+    assert MaxTrackSizingFunction.fit_content(LengthPercentage.calc(h)) == MaxTrackSizingFunction.fit_content_calc(h)
+    assert MinTrackSizingFunction.from_max(MaxTrackSizingFunction.fit_content_calc(h)) == MIN_TRACK_AUTO
+    assert MinTrackSizingFunction.from_dimension(Dimension.fit_content_calc(h)) == MIN_TRACK_AUTO
+    assert MaxTrackSizingFunction.from_expanded(.Calc(h)) == MaxTrackSizingFunction.calc(h)
+    assert MinTrackSizingFunction.calc(h).expand() == .Calc(h)
+
+    let t_calc = TrackSizingFunction.minmax(MinTrackSizingFunction.calc(h), MaxTrackSizingFunction.fr(1.0))
+    assert t_calc.has_fixed_component()
+    assert !TrackSizingFunction.auto().has_fixed_component()
+}
+
+test "style_grid: repetition helpers and GridAutoFlow" {
+    assert GridAutoFlow.Row.primary_axis() == .Horizontal
+    assert !GridAutoFlow.Row.is_dense()
+    assert GridAutoFlow.RowDense.is_dense()
+    assert GridAutoFlow.Column.primary_axis() == .Vertical
+    assert GridAutoFlow.ColumnDense.is_dense()
+
+    assert repeat_count(123, []) == GridTemplateComponent.Repeat(GridTemplateRepetition {
+        count: .Count(123)
+        tracks: []
+        line_names: []
+    })
+    assert repeat_auto_fit([]) == GridTemplateComponent.Repeat(GridTemplateRepetition {
+        count: .AutoFit
+        tracks: []
+        line_names: []
+    })
+    assert repeat_auto_fill([]) == GridTemplateComponent.Repeat(GridTemplateRepetition {
+        count: .AutoFill
+        tracks: []
+        line_names: []
+    })
+    assert RepetitionCount.from_str("auto-fit") == .Some(.AutoFit)
+    assert RepetitionCount.from_str("auto-fill") == .Some(.AutoFill)
+    assert RepetitionCount.from_str("invalid") == .None
+
+    let even = evenly_sized_tracks(3)
+    assert even.len() == 1
+    assert !even[0].is_auto_repetition()
+}
+
+// ===========================================================================
+// Style defaults & type size checks (ported from src/style/mod.rs)
+// ===========================================================================
+
+test "style: defaults match and helper methods" {
+    let s = Style.default()
+    assert s.display == .Flex
+    assert !s.item_is_table
+    assert !s.item_is_replaced
+    assert !s.item_is_compressible_replaced
+    assert s.box_sizing == .BorderBox
+    assert s.direction == .Ltr
+    assert s.overflow == Point { x: .Visible, y: .Visible }
+    assert s.scrollbar_width == 0.0
+    assert s.contain == CONTAIN_NONE
+    assert s.float == .None
+    assert s.clear == .None
+    assert s.position == .Static
+    assert s.inset == Rect.auto_lpa()
+    assert s.margin == Rect.zero_lpa()
+    assert s.padding == Rect.zero_lp()
+    assert s.border == Rect.zero_lp()
+    assert s.size == Size.auto_dim()
+    assert s.min_size == Size.auto_lpa()
+    assert s.max_size == Size.auto_lpa()
+    assert s.aspect_ratio == .None
+    assert s.gap == Size.zero_lp()
+    assert s.align_items == ALIGN_ITEMS_NORMAL
+    assert s.align_self == .None
+    assert s.justify_items == ALIGN_ITEMS_NORMAL
+    assert s.justify_self == .None
+    assert s.align_content == ALIGN_CONTENT_NORMAL
+    assert s.justify_content == ALIGN_CONTENT_NORMAL
+    assert s.text_align == .Auto
+    assert s.flex_direction == .Row
+    assert s.flex_wrap == .NoWrap
+    assert s.flex_line_count == 1
+    assert s.flex_basis == DIM_AUTO
+    assert s.flex_grow == 0.0
+    assert s.flex_shrink == 1.0
+    assert s.grid_auto_flow == .Row
+    assert s.grid_lanes_direction == .Normal
+    assert s.fit_tolerance == FIT_TOLERANCE_ZERO
+    assert s.grid_row == line_grid_placement_auto()
+    assert s.grid_column == line_grid_placement_auto()
+
+    assert s.box_generation_mode() == .Normal
+    assert !s.is_block()
+    assert s.grid_align_content(.Inline) == ALIGN_CONTENT_STRETCH
+
+    let hidden = Style { display: .None }
+    assert hidden.box_generation_mode() == .None
+
+    let blk = Style { display: .Block }
+    assert blk.is_block()
+
+    let fr = Style { display: .FlowRoot }
+    assert !fr.is_block()
+
+    let clone_s = s.clone()
+    assert clone_s == s
+}
+
+test "style: compact size_of budgets" {
+    assert std.mem.size_of<CompactLength>() == 8
+    assert std.mem.size_of<CalcHandle>() == 8
+    assert std.mem.size_of<LengthPercentage>() == 8
+    assert std.mem.size_of<LengthPercentageAuto>() == 8
+    assert std.mem.size_of<Dimension>() == 8
+    assert std.mem.size_of<FitTolerance>() == 8
+    assert std.mem.size_of<MinTrackSizingFunction>() == 8
+    assert std.mem.size_of<MaxTrackSizingFunction>() == 8
+    assert std.mem.size_of<TrackSizingFunction>() == 16
+    assert std.mem.size_of<AlignItems>() <= 2
+    assert std.mem.size_of<AlignContent>() <= 2
+}
+
+test "style_grid: repetition_track_count_saturates" {
+    let tracks: Vec<TrackSizingFunction> = Vec.with_capacity(65536)
+    for _i in 0u64..65536 {
+        tracks.push(TRACK_AUTO)
+    }
+    let rep = GridTemplateRepetition {
+        count: .Count(1)
+        tracks: move tracks
+        line_names: []
+    }
+    assert rep.track_count() == std.u16.MAX
+}
+
+test "util: FrontBackVecBuilder order, one-end, zero-cap, owned move" {
+    let b: FrontBackVecBuilder<u32> = FrontBackVecBuilder.with_capacity(6)
+    for v in 0u32..6 {
+        if v % 2 == 0 {
+            b.push_front(v)
+        } else {
+            b.push_back(v)
+        }
+    }
+    let (vec, front_len) = b.into_vec()
+    assert front_len == 3
+    assert vec == [0u32, 2, 4, 5, 3, 1]
+
+    let bf: FrontBackVecBuilder<u32> = FrontBackVecBuilder.with_capacity(3)
+    for v in 0u32..3 { bf.push_front(v) }
+    let (vf, fl) = bf.into_vec()
+    assert fl == 3 && vf == [0u32, 1, 2]
+
+    let bb: FrontBackVecBuilder<u32> = FrontBackVecBuilder.with_capacity(3)
+    for v in 0u32..3 { bb.push_back(v) }
+    let (vb, bl) = bb.into_vec()
+    assert bl == 0 && vb == [2u32, 1, 0]
+
+    let bz: FrontBackVecBuilder<u8> = FrontBackVecBuilder.with_capacity(0)
+    let (vz, zl) = bz.into_vec()
+    assert vz.is_empty() && zl == 0
+
+    let bo: FrontBackVecBuilder<Vec<u32>> = FrontBackVecBuilder.with_capacity(2)
+    bo.push_back([1u32, 2])
+    bo.push_front([3u32])
+    let (vo, ol) = bo.into_vec()
+    assert ol == 1 && vo.len() == 2 && vo[0] == [3u32] && vo[1] == [1u32, 2]
+}
+
+// ===========================================================================
+// Flexbox balance unit tests (exact port of src/compute/flexbox.rs mod balance::tests)
+// ===========================================================================
+
+priv fn naive_to_size(v: f32) -> f64 {
+    let x = v.to_f64()
+    let hi = std.f32.MAX.to_f64()
+    if x < 0.0 || std.f64.is_nan(x) { 0.0 } else if x > hi { hi } else { x }
+}
+
+priv fn naive_line_size(sums: Vec<f64>, gap: f64, start: u64, end: u64) -> f64 {
+    let start_sum = if start == 0 { 0.0 } else { sums[start - 1] }
+    sums[end] - start_sum - gap
+}
+
+priv fn naive_line_cost(sums: Vec<f64>, gap: f64, limit: f64, start: u64, end: u64) -> f64 {
+    let sz = naive_line_size(sums, gap, start, end)
+    if end > start && sz > limit { std.f64.INFINITY } else { sz * sz }
+}
+
+priv fn naive_greedy_line_count(sums: Vec<f64>, gap: f64, limit: f64) -> u64 {
+    let n = sums.len()
+    let line_count: u64 = 1
+    let index: u64 = 0
+    while index < n {
+        let next = index
+        while next < n && naive_line_size(sums, gap, index, next) <= limit {
+            next += 1
+        }
+        if next == index { next = index + 1 }
+        index = next
+        if index < n { line_count += 1 }
+    }
+    line_count
+}
+
+priv fn naive_zero_boundary_valid(
+    sums: Vec<f64>,
+    is_zero: Vec<bool>,
+    gap: f64,
+    limit: f64,
+    min_errors: Vec<f64>,
+    lines: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    let n = sums.len()
+    if !is_zero[end + 1] { return true }
+    let max_g = n - lines
+    for glued_end in (end + 1)..=max_g {
+        if naive_line_size(sums, gap, start, glued_end) > limit { break }
+        if std.f64.is_finite(min_errors[(lines - 2) * n + glued_end + 1]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn naive_balanced_line_item_counts(item_sizes: Vec<f32>, line_limit: f32, gap_between_items: f32, min_line_count: u64) -> Vec<u64> {
+    let n = item_sizes.len()
+    let gap = naive_to_size(gap_between_items)
+    let limit = line_limit.to_f64()
+    let sums: Vec<f64> = Vec.with_capacity(n)
+    let is_zero: Vec<bool> = Vec.with_capacity(n)
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let sz = naive_to_size(item_sizes[i])
+        sum += sz + gap
+        sums.push(sum)
+        is_zero.push(sz == 0.0)
+    }
+    let clamped_min: u64 = if min_line_count < 1 { 1 } else if min_line_count > n { n } else { min_line_count }
+    let greedy = naive_greedy_line_count(sums, gap, limit)
+    let line_count = if greedy > clamped_min { greedy } else { clamped_min }
+
+    let min_errors: Vec<f64> = Vec.with_capacity(line_count * n)
+    for start in 0..n {
+        min_errors.push(naive_line_cost(sums, gap, limit, start, n - 1))
+    }
+    for lines in 2..=line_count {
+        let row = (lines - 1) * n
+        for start in 0..n {
+            let min_err = std.f64.INFINITY
+            let end = start
+            while end + lines <= n {
+                let lc = naive_line_cost(sums, gap, limit, start, end)
+                if lc == std.f64.INFINITY { break }
+                if naive_zero_boundary_valid(sums, is_zero, gap, limit, min_errors, lines, start, end) {
+                    let err = lc + min_errors[row - n + end + 1]
+                    if err < min_err { min_err = err }
+                }
+                end += 1
+            }
+            min_errors.push(min_err)
+        }
+    }
+
+    assert std.f64.is_finite(min_errors[(line_count - 1) * n])
+    let counts: Vec<u64> = Vec.with_capacity(line_count)
+    let start: u64 = 0
+    let rem = line_count
+    while rem > 0 {
+        rem -= 1
+        let target = min_errors[rem * n + start]
+        let end = n - 1 - rem
+        loop {
+            let lc = naive_line_cost(sums, gap, limit, start, end)
+            if lc != std.f64.INFINITY && (rem == 0 || naive_zero_boundary_valid(sums, is_zero, gap, limit, min_errors, rem + 1, start, end)) {
+                let rem_err = if rem == 0 { 0.0 } else { min_errors[(rem - 1) * n + end + 1] }
+                if lc + rem_err == target { break }
+            }
+            assert end > start
+            end -= 1
+        }
+        counts.push(end - start + 1)
+        start = end + 1
+    }
+    assert start == n
+    counts
+}
+
+test "flexbox balance: zero_sized_item_rule" {
+    let c1 = flex_balanced_line_item_counts([70.0f32, 0.0, 20.0], 100.0, 10.0, 1)
+    assert c1 == [2u64, 1]
+    let c2 = flex_balanced_line_item_counts([150.0f32, 0.0, 30.0], 100.0, 0.0, 1)
+    assert c2 == [1u64, 2]
+    let c3 = flex_balanced_line_item_counts([70.0f32, 0.0, 0.0], 100.0, 0.0, 2)
+    assert c3 == [2u64, 1]
+}
+
+test "flexbox balance: matches_naive_dp (5000 cases)" {
+    let state: u64 = 0x243F_6A88_85A3_08D3
+    for c in 0u64..5000 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let r_cnt = (state >> 32).to_u32()
+        let item_count: u64 = if c % 20 == 0 { ((r_cnt % 60) + 1).to_u64() } else { ((r_cnt % 15) + 1).to_u64() }
+
+        let item_sizes: Vec<f32> = Vec.with_capacity(item_count)
+        for _i in 0..item_count {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            let kind = (state >> 32).to_u32() % 8
+            let sz: f32 = if kind == 0 || kind == 1 {
+                0.0
+            } else if kind == 2 {
+                -10.0
+            } else {
+                state = state ^ (state << 13)
+                state = state ^ (state >> 7)
+                state = state ^ (state << 17)
+                ((state >> 32).to_u32() % 8).to_f32() * 25.0
+            }
+            item_sizes.push(sz)
+        }
+
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let lim_kind = (state >> 32).to_u32() % 5
+        let line_limit: f32 = if lim_kind == 0 {
+            std.f32.INFINITY
+        } else {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            ((state >> 32).to_u32() % 10).to_f32() * 30.0
+        }
+
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let gap: f32 = ((state >> 32).to_u32() % 4).to_f32() * 5.0
+
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let min_lc: u64 = ((state >> 32).to_u32() % (item_count.to_u32() + 2)).to_u64()
+
+        let expected = naive_balanced_line_item_counts(item_sizes, line_limit, gap, min_lc)
+        let actual = flex_balanced_line_item_counts(item_sizes, line_limit, gap, min_lc)
+        assert actual == expected
+    }
+}

@@ -1,0 +1,535 @@
+namespace taffy
+
+/// Sets the layout algorithm used for the children of a node.
+@derive(Copy, Eq)
+pub enum Display {
+    /// CSS Block layout
+    Block
+    /// CSS Block layout establishing a new block formatting context (`display: flow-root`)
+    FlowRoot
+    /// CSS Flexbox layout
+    Flex
+    /// CSS Grid layout
+    Grid
+    /// CSS Grid Level 3 Grid Lanes (Masonry) layout
+    GridLanes
+    /// Node and its children generate no boxes
+    None
+}
+
+/// Default `Display` mode (`Display.Flex`).
+pub fn Display.default() -> Display {
+    .Flex
+}
+
+/// Display string representation matching Taffy's `fmt::Display`.
+pub fn Display.to_str(d: Display) -> str {
+    match d {
+        .None => "NONE"
+        .Block => "BLOCK"
+        .FlowRoot => "FLOW-ROOT"
+        .Flex => "FLEX"
+        .Grid => "GRID"
+        .GridLanes => "GRID-LANES"
+    }
+}
+
+/// Abstracted box generation mode (`Normal` vs `None`).
+@derive(Copy, Eq)
+pub enum BoxGenerationMode {
+    Normal
+    None
+}
+
+pub fn BoxGenerationMode.default() -> BoxGenerationMode {
+    .Normal
+}
+
+/// Sets the direction of text, table and grid columns, and horizontal overflow.
+@derive(Copy, Eq)
+pub enum Direction {
+    /// Left-to-right
+    Ltr
+    /// Right-to-left
+    Rtl
+}
+
+pub fn Direction.default() -> Direction { .Ltr }
+
+/// Returns true if the direction is right-to-left.
+pub fn Direction.is_rtl(d: Direction) -> bool {
+    d is .Rtl
+}
+
+/// CSS writing mode (used for text measurement and axis mapping).
+@derive(Copy, Eq)
+pub enum WritingMode {
+    HorizontalTb
+    VerticalRl
+    VerticalLr
+}
+
+pub fn WritingMode.default() -> WritingMode { .HorizontalTb }
+
+pub fn WritingMode.is_vertical(w: WritingMode) -> bool {
+    w is .VerticalRl | .VerticalLr
+}
+
+/// Specifies whether size styles apply to the content box or border box.
+@derive(Copy, Eq)
+pub enum BoxSizing {
+    /// Size includes padding and border (default in Taffy)
+    BorderBox
+    /// Size excludes padding and border
+    ContentBox
+}
+
+pub fn BoxSizing.default() -> BoxSizing { .BorderBox }
+
+/// How children overflowing their container affect layout.
+@derive(Copy, Eq)
+pub enum Overflow {
+    Visible
+    Clip
+    Hidden
+    Scroll
+}
+
+pub fn Overflow.default() -> Overflow { .Visible }
+
+/// Returns true for overflow modes that contain their contents (`Hidden` or `Scroll`).
+pub fn Overflow.is_scroll_container(o: Overflow) -> bool {
+    o is .Hidden | .Scroll
+}
+
+/// Returns `.Some(0.0)` if this overflow mode makes automatic min size `0.0`, else `.None`.
+pub fn Overflow.maybe_into_automatic_min_size(o: Overflow) -> Option<f32> {
+    if o.is_scroll_container() { .Some(0.0) } else { .None }
+}
+
+/// The CSS positioning strategy for an item.
+@derive(Copy, Eq)
+pub enum Position {
+    /// Normal flow; `inset` ignored; not a containing block (default)
+    Static
+    /// Normal flow + `inset` offset; establishes containing block for `absolute`
+    Relative
+    /// Out-of-flow relative to closest positioned ancestor
+    Absolute
+    /// Out-of-flow relative to root / fixed containing block
+    Fixed
+    /// Normal flow (no `inset` offset); establishes containing block for `absolute`
+    Sticky
+}
+
+pub fn Position.default() -> Position { .Static }
+
+/// Returns true if this position takes the item out of normal flow (`Absolute` or `Fixed`).
+pub fn Position.is_out_of_flow(p: Position) -> bool {
+    p is .Absolute | .Fixed
+}
+
+/// Returns true if this position makes the item a containing block for `absolute` descendants.
+pub fn Position.is_positioned(p: Position) -> bool {
+    !(p is .Static)
+}
+
+/// Which out-of-flow positions a node establishes a containing block for.
+@derive(Copy, Eq)
+pub struct ContainingBlockClaims {
+    pub absolute: bool
+    pub fixed: bool
+}
+
+pub const CB_CLAIMS_NONE: ContainingBlockClaims = ContainingBlockClaims { absolute: false, fixed: false }
+pub const CB_CLAIMS_ALL: ContainingBlockClaims = ContainingBlockClaims { absolute: true, fixed: true }
+
+pub fn ContainingBlockClaims.none() -> ContainingBlockClaims { CB_CLAIMS_NONE }
+pub fn ContainingBlockClaims.all() -> ContainingBlockClaims { CB_CLAIMS_ALL }
+
+/// Whether the node is the containing block for a box with the given `position`.
+pub fn ContainingBlockClaims.for_position(c: ContainingBlockClaims, pos: Position) -> bool {
+    match pos {
+        .Absolute => c.absolute
+        .Fixed => c.fixed
+        _ => false
+    }
+}
+
+/// Floats a box to the left or right (applies to children of a block layout).
+@derive(Copy, Eq)
+pub enum Float {
+    Left
+    Right
+    None
+}
+
+pub fn Float.default() -> Float { .None }
+
+/// Whether a definitely-floated box is floated left or right.
+@derive(Copy, Eq)
+pub enum FloatDirection {
+    Left
+    Right
+}
+
+/// The opposite float side.
+pub fn FloatDirection.opposite(d: FloatDirection) -> FloatDirection {
+    match d {
+        .Left => .Right
+        .Right => .Left
+    }
+}
+
+/// Whether the box is floated.
+pub fn Float.is_floated(f: Float) -> bool {
+    f is .Left | .Right
+}
+
+/// Converts `Float` into `Option<FloatDirection>`.
+pub fn Float.float_direction(f: Float) -> Option<FloatDirection> {
+    match f {
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .None => .None
+    }
+}
+
+/// Gives a box clearance below preceding floats.
+@derive(Copy, Eq)
+pub enum Clear {
+    Left
+    Right
+    Both
+    None
+}
+
+pub fn Clear.default() -> Clear { .None }
+
+/// The layout-affecting parts of the CSS `contain` property.
+@derive(Copy, Eq)
+pub struct Contain {
+    pub bits: u8
+}
+
+pub const CONTAIN_NONE: Contain = Contain { bits: 0 }
+pub const CONTAIN_LAYOUT: Contain = Contain { bits: 1 }
+pub const CONTAIN_PAINT: Contain = Contain { bits: 2 }
+pub const CONTAIN_CONTENT: Contain = Contain { bits: 3 }
+pub const CONTAIN_SIZE: Contain = Contain { bits: 4 }
+pub const CONTAIN_INLINE_SIZE: Contain = Contain { bits: 8 }
+pub const CONTAIN_STYLE: Contain = Contain { bits: 16 }
+
+pub fn Contain.none() -> Contain { CONTAIN_NONE }
+pub fn Contain.default() -> Contain { CONTAIN_NONE }
+pub fn Contain.layout() -> Contain { CONTAIN_LAYOUT }
+pub fn Contain.paint() -> Contain { CONTAIN_PAINT }
+pub fn Contain.content() -> Contain { CONTAIN_CONTENT }
+
+/// Returns whether `a` contains all flags in `b`.
+pub fn Contain.contains(a: Contain, b: Contain) -> bool {
+    (a.bits & b.bits) == b.bits
+}
+
+/// Returns whether `a` contains any flag in `b`.
+pub fn Contain.intersects(a: Contain, b: Contain) -> bool {
+    (a.bits & b.bits) != 0
+}
+
+/// Returns the union of containment flags in `a` and `b`.
+pub fn Contain.union(a: Contain, b: Contain) -> Contain {
+    Contain { bits: a.bits | b.bits }
+}
+
+/// Whether this containment establishes an independent formatting context (`layout` or `paint`).
+pub fn Contain.establishes_independent_formatting_context(c: Contain) -> bool {
+    c.intersects(CONTAIN_CONTENT)
+}
+
+/// Whether this containment suppresses the box's baseline (`layout` containment).
+pub fn Contain.suppresses_baseline(c: Contain) -> bool {
+    c.contains(CONTAIN_LAYOUT)
+}
+
+/// Whether this containment contains scrollable overflow (`layout` or `paint`).
+pub fn Contain.contains_scrollable_overflow(c: Contain) -> bool {
+    c.intersects(CONTAIN_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Alignment types (Taffy v0.17.0 struct + keyword + safety design)
+// ---------------------------------------------------------------------------
+
+/// The position-keyword half of `AlignItems` (`AlignSelf`, `JustifyItems`, `JustifySelf`).
+@derive(Copy, Eq)
+pub enum AlignItemsKeyword {
+    Normal
+    Start
+    End
+    FlexStart
+    FlexEnd
+    SelfStart
+    SelfEnd
+    Center
+    Baseline
+    Stretch
+}
+
+pub fn AlignItemsKeyword.default() -> AlignItemsKeyword { .Normal }
+
+/// The position-keyword half of `AlignContent` (`JustifyContent`).
+@derive(Copy, Eq)
+pub enum AlignContentKeyword {
+    Normal
+    Start
+    End
+    FlexStart
+    FlexEnd
+    Center
+    Stretch
+    SpaceBetween
+    SpaceEvenly
+    SpaceAround
+}
+
+pub fn AlignContentKeyword.default() -> AlignContentKeyword { .Normal }
+
+/// Returns the reversed keyword for RTL contexts.
+pub fn AlignContentKeyword.reversed(k: AlignContentKeyword) -> AlignContentKeyword {
+    match k {
+        .Start => .End
+        .End => .Start
+        .FlexStart => .FlexEnd
+        .FlexEnd => .FlexStart
+        .Stretch => .End
+        _ => k
+    }
+}
+
+/// The overflow-position modifier (`safe` / `unsafe` / unspecified `Default`).
+@derive(Copy, Eq)
+pub enum AlignmentSafety {
+    Default
+    Unsafe
+    Safe
+}
+
+pub fn AlignmentSafety.default() -> AlignmentSafety { .Default }
+
+/// Controls how child nodes are aligned (`align-items`, `align-self`, `justify-items`, `justify-self`).
+@derive(Copy, Eq)
+pub struct AlignItems {
+    pub keyword: AlignItemsKeyword = AlignItemsKeyword.Normal
+    pub safety: AlignmentSafety = AlignmentSafety.Default
+}
+
+pub const ALIGN_ITEMS_NORMAL: AlignItems = AlignItems { keyword: .Normal, safety: .Default }
+pub const ALIGN_ITEMS_START: AlignItems = AlignItems { keyword: .Start, safety: .Default }
+pub const ALIGN_ITEMS_END: AlignItems = AlignItems { keyword: .End, safety: .Default }
+pub const ALIGN_ITEMS_FLEX_START: AlignItems = AlignItems { keyword: .FlexStart, safety: .Default }
+pub const ALIGN_ITEMS_FLEX_END: AlignItems = AlignItems { keyword: .FlexEnd, safety: .Default }
+pub const ALIGN_ITEMS_SELF_START: AlignItems = AlignItems { keyword: .SelfStart, safety: .Default }
+pub const ALIGN_ITEMS_SELF_END: AlignItems = AlignItems { keyword: .SelfEnd, safety: .Default }
+pub const ALIGN_ITEMS_CENTER: AlignItems = AlignItems { keyword: .Center, safety: .Default }
+pub const ALIGN_ITEMS_BASELINE: AlignItems = AlignItems { keyword: .Baseline, safety: .Default }
+pub const ALIGN_ITEMS_STRETCH: AlignItems = AlignItems { keyword: .Stretch, safety: .Default }
+pub const ALIGN_ITEMS_SAFE_START: AlignItems = AlignItems { keyword: .Start, safety: .Safe }
+pub const ALIGN_ITEMS_SAFE_END: AlignItems = AlignItems { keyword: .End, safety: .Safe }
+pub const ALIGN_ITEMS_SAFE_FLEX_START: AlignItems = AlignItems { keyword: .FlexStart, safety: .Safe }
+pub const ALIGN_ITEMS_SAFE_FLEX_END: AlignItems = AlignItems { keyword: .FlexEnd, safety: .Safe }
+pub const ALIGN_ITEMS_SAFE_CENTER: AlignItems = AlignItems { keyword: .Center, safety: .Safe }
+pub const ALIGN_ITEMS_SAFE_SELF_START: AlignItems = AlignItems { keyword: .SelfStart, safety: .Safe }
+pub const ALIGN_ITEMS_SAFE_SELF_END: AlignItems = AlignItems { keyword: .SelfEnd, safety: .Safe }
+
+pub fn AlignItems.default() -> AlignItems { ALIGN_ITEMS_NORMAL }
+pub fn AlignItems.normal() -> AlignItems { ALIGN_ITEMS_NORMAL }
+pub fn AlignItems.start() -> AlignItems { ALIGN_ITEMS_START }
+pub fn AlignItems.end() -> AlignItems { ALIGN_ITEMS_END }
+pub fn AlignItems.flex_start() -> AlignItems { ALIGN_ITEMS_FLEX_START }
+pub fn AlignItems.flex_end() -> AlignItems { ALIGN_ITEMS_FLEX_END }
+pub fn AlignItems.self_start() -> AlignItems { ALIGN_ITEMS_SELF_START }
+pub fn AlignItems.self_end() -> AlignItems { ALIGN_ITEMS_SELF_END }
+pub fn AlignItems.center() -> AlignItems { ALIGN_ITEMS_CENTER }
+pub fn AlignItems.baseline() -> AlignItems { ALIGN_ITEMS_BASELINE }
+pub fn AlignItems.stretch() -> AlignItems { ALIGN_ITEMS_STRETCH }
+pub fn AlignItems.safe_start() -> AlignItems { ALIGN_ITEMS_SAFE_START }
+pub fn AlignItems.safe_end() -> AlignItems { ALIGN_ITEMS_SAFE_END }
+pub fn AlignItems.safe_flex_start() -> AlignItems { ALIGN_ITEMS_SAFE_FLEX_START }
+pub fn AlignItems.safe_flex_end() -> AlignItems { ALIGN_ITEMS_SAFE_FLEX_END }
+pub fn AlignItems.safe_center() -> AlignItems { ALIGN_ITEMS_SAFE_CENTER }
+pub fn AlignItems.safe_self_start() -> AlignItems { ALIGN_ITEMS_SAFE_SELF_START }
+pub fn AlignItems.safe_self_end() -> AlignItems { ALIGN_ITEMS_SAFE_SELF_END }
+
+/// Returns true iff this carries the `safe` overflow-position modifier.
+pub fn AlignItems.is_safe(a: AlignItems) -> bool {
+    a.safety is .Safe
+}
+
+/// Returns this alignment with the given overflow-position modifier.
+pub fn AlignItems.with_safety(a: AlignItems, safety: AlignmentSafety) -> AlignItems {
+    AlignItems { keyword: a.keyword, safety }
+}
+
+/// Returns the underlying position keyword.
+pub fn AlignItems.get_keyword(a: AlignItems) -> AlignItemsKeyword {
+    a.keyword
+}
+
+/// Returns true if the keyword is `Stretch` or `Normal`.
+pub fn AlignItems.is_stretch_or_normal(a: AlignItems) -> bool {
+    a.keyword is .Stretch | .Normal
+}
+
+/// Resolve `SelfStart`/`SelfEnd` to `Start`/`End` relative to container direction.
+pub fn AlignItems.resolve_self_relative(a: AlignItems, item_direction: Direction, container_direction: Direction, axis_is_inline: bool) -> AlignItems {
+    let flip = axis_is_inline && item_direction != container_direction
+    let kw: AlignItemsKeyword = match a.keyword {
+        .SelfStart => if flip { .End } else { .Start }
+        .SelfEnd => if flip { .Start } else { .End }
+        other => other
+    }
+    AlignItems { keyword: kw, safety: a.safety }
+}
+
+// Alignment of an item along an axis (`align-self`, `justify-items`, `justify-self` all use `AlignItems`).
+
+/// Controls distribution of space between and around content items (`align-content`, `justify-content`).
+@derive(Copy, Eq)
+pub struct AlignContent {
+    pub keyword: AlignContentKeyword = AlignContentKeyword.Normal
+    pub safety: AlignmentSafety = AlignmentSafety.Default
+}
+
+pub const ALIGN_CONTENT_NORMAL: AlignContent = AlignContent { keyword: .Normal, safety: .Default }
+pub const ALIGN_CONTENT_START: AlignContent = AlignContent { keyword: .Start, safety: .Default }
+pub const ALIGN_CONTENT_END: AlignContent = AlignContent { keyword: .End, safety: .Default }
+pub const ALIGN_CONTENT_FLEX_START: AlignContent = AlignContent { keyword: .FlexStart, safety: .Default }
+pub const ALIGN_CONTENT_FLEX_END: AlignContent = AlignContent { keyword: .FlexEnd, safety: .Default }
+pub const ALIGN_CONTENT_CENTER: AlignContent = AlignContent { keyword: .Center, safety: .Default }
+pub const ALIGN_CONTENT_STRETCH: AlignContent = AlignContent { keyword: .Stretch, safety: .Default }
+pub const ALIGN_CONTENT_SPACE_BETWEEN: AlignContent = AlignContent { keyword: .SpaceBetween, safety: .Default }
+pub const ALIGN_CONTENT_SPACE_EVENLY: AlignContent = AlignContent { keyword: .SpaceEvenly, safety: .Default }
+pub const ALIGN_CONTENT_SPACE_AROUND: AlignContent = AlignContent { keyword: .SpaceAround, safety: .Default }
+pub const ALIGN_CONTENT_SAFE_START: AlignContent = AlignContent { keyword: .Start, safety: .Safe }
+pub const ALIGN_CONTENT_SAFE_END: AlignContent = AlignContent { keyword: .End, safety: .Safe }
+pub const ALIGN_CONTENT_SAFE_FLEX_START: AlignContent = AlignContent { keyword: .FlexStart, safety: .Safe }
+pub const ALIGN_CONTENT_SAFE_FLEX_END: AlignContent = AlignContent { keyword: .FlexEnd, safety: .Safe }
+pub const ALIGN_CONTENT_SAFE_CENTER: AlignContent = AlignContent { keyword: .Center, safety: .Safe }
+
+pub fn AlignContent.default() -> AlignContent { ALIGN_CONTENT_NORMAL }
+pub fn AlignContent.normal() -> AlignContent { ALIGN_CONTENT_NORMAL }
+pub fn AlignContent.start() -> AlignContent { ALIGN_CONTENT_START }
+pub fn AlignContent.end() -> AlignContent { ALIGN_CONTENT_END }
+pub fn AlignContent.flex_start() -> AlignContent { ALIGN_CONTENT_FLEX_START }
+pub fn AlignContent.flex_end() -> AlignContent { ALIGN_CONTENT_FLEX_END }
+pub fn AlignContent.center() -> AlignContent { ALIGN_CONTENT_CENTER }
+pub fn AlignContent.stretch() -> AlignContent { ALIGN_CONTENT_STRETCH }
+pub fn AlignContent.space_between() -> AlignContent { ALIGN_CONTENT_SPACE_BETWEEN }
+pub fn AlignContent.space_evenly() -> AlignContent { ALIGN_CONTENT_SPACE_EVENLY }
+pub fn AlignContent.space_around() -> AlignContent { ALIGN_CONTENT_SPACE_AROUND }
+pub fn AlignContent.safe_start() -> AlignContent { ALIGN_CONTENT_SAFE_START }
+pub fn AlignContent.safe_end() -> AlignContent { ALIGN_CONTENT_SAFE_END }
+pub fn AlignContent.safe_flex_start() -> AlignContent { ALIGN_CONTENT_SAFE_FLEX_START }
+pub fn AlignContent.safe_flex_end() -> AlignContent { ALIGN_CONTENT_SAFE_FLEX_END }
+pub fn AlignContent.safe_center() -> AlignContent { ALIGN_CONTENT_SAFE_CENTER }
+
+/// Returns true iff this carries the `safe` overflow-position modifier.
+pub fn AlignContent.is_safe(a: AlignContent) -> bool {
+    a.safety is .Safe
+}
+
+/// Returns this alignment with the given overflow-position modifier.
+pub fn AlignContent.with_safety(a: AlignContent, safety: AlignmentSafety) -> AlignContent {
+    AlignContent { keyword: a.keyword, safety }
+}
+
+/// Returns the underlying position keyword.
+pub fn AlignContent.get_keyword(a: AlignContent) -> AlignContentKeyword {
+    a.keyword
+}
+
+// Note: `justify-content` uses `AlignContent` directly (Blood has no unrefined type aliases).
+
+// ---------------------------------------------------------------------------
+// Block layout enums
+// ---------------------------------------------------------------------------
+
+/// Used by block layout to implement legacy `<center>` and `align` attributes.
+@derive(Copy, Eq)
+pub enum TextAlign {
+    Auto
+    LegacyLeft
+    LegacyRight
+    LegacyCenter
+}
+
+pub fn TextAlign.default() -> TextAlign { .Auto }
+
+// ---------------------------------------------------------------------------
+// Flexbox enums
+// ---------------------------------------------------------------------------
+
+/// Controls whether flex items wrap onto multiple lines and whether lines are balanced.
+@derive(Copy, Eq)
+pub enum FlexWrap {
+    NoWrap
+    Wrap
+    WrapReverse
+    Balance
+    BalanceReverse
+}
+
+pub fn FlexWrap.default() -> FlexWrap { .NoWrap }
+
+/// Is this a wrapping mode (any value other than `NoWrap`)?
+pub fn FlexWrap.is_multi_line(w: FlexWrap) -> bool {
+    !(w is .NoWrap)
+}
+
+/// Do lines stack in the opposite direction to the cross axis?
+pub fn FlexWrap.is_reverse(w: FlexWrap) -> bool {
+    w is .WrapReverse | .BalanceReverse
+}
+
+/// Are items balanced across lines?
+pub fn FlexWrap.is_balance(w: FlexWrap) -> bool {
+    w is .Balance | .BalanceReverse
+}
+
+// Note: flex wrap modes use `FlexWrap` directly (`NoWrap`, `Wrap`, `WrapReverse`, `Balance`, `BalanceReverse`).
+
+/// The direction of the flexbox layout main axis.
+@derive(Copy, Eq)
+pub enum FlexDirection {
+    Row
+    Column
+    RowReverse
+    ColumnReverse
+}
+
+pub fn FlexDirection.default() -> FlexDirection { .Row }
+
+/// Is the direction `Row` or `RowReverse`?
+pub fn FlexDirection.is_row(d: FlexDirection) -> bool {
+    d is .Row | .RowReverse
+}
+
+/// Is the direction `Column` or `ColumnReverse`?
+pub fn FlexDirection.is_column(d: FlexDirection) -> bool {
+    d is .Column | .ColumnReverse
+}
+
+/// Is the direction `RowReverse` or `ColumnReverse`?
+pub fn FlexDirection.is_reverse(d: FlexDirection) -> bool {
+    d is .RowReverse | .ColumnReverse
+}
+
+/// The `AbsoluteAxis` that corresponds to the main axis.
+pub fn FlexDirection.main_axis(d: FlexDirection) -> AbsoluteAxis {
+    if d.is_row() { .Horizontal } else { .Vertical }
+}
+
+/// The `AbsoluteAxis` that corresponds to the cross axis.
+pub fn FlexDirection.cross_axis(d: FlexDirection) -> AbsoluteAxis {
+    if d.is_row() { .Vertical } else { .Horizontal }
+}

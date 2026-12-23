@@ -1,0 +1,941 @@
+namespace taffy
+
+// ===========================================================================
+// Shared test helpers for hand-written test suites
+// ===========================================================================
+
+priv fn hw_new_test_tree() -> TaffyTree<TestNodeContext> {
+    TaffyTree.new()
+}
+
+priv fn hw_avail_to_test(a: AvailableSpace) -> TestAvailableSpace {
+    match a {
+        .Definite(v) => .Definite(v)
+        .MinContent => .MinContent
+        .MaxContent => .MaxContent
+    }
+}
+
+/// Exact Blood port of `taffy_test_helpers::test_measure_function`.
+priv fn hw_test_measure_function(
+    inputs: LayoutInput,
+    _node_id: NodeId,
+    mut context: Option<TestNodeContext>,
+    style: Style,
+    calc_pool: CalcPool,
+) -> LayoutOutput {
+    let is_horizontal_text = match context {
+        .Some(c) => c.is_horizontal_ahem_text()
+        .None => false
+    }
+    let output = compute_leaf_layout(
+        inputs,
+        style,
+        { h, b => calc_pool.eval(h, b) },
+        { known_dimensions, available_space =>
+            if known_dimensions.width is .Some(w) && known_dimensions.height is .Some(h) {
+                Size { width: w, height: h }
+            } else {
+                let test_known = TestKnownDimensions { width: known_dimensions.width, height: known_dimensions.height }
+                let test_avail = TestAvailableSize {
+                    width: hw_avail_to_test(available_space.width)
+                    height: hw_avail_to_test(available_space.height)
+                }
+                let ctx_owned = std.mem.take(mut context)
+                match move ctx_owned {
+                    .Some(c) => {
+                        let measured = c.measure(test_known, test_avail)
+                        context = .Some(move c)
+                        Size { width: measured.width, height: measured.height }
+                    }
+                    .None => Size {
+                        width: known_dimensions.width ?? 0.0
+                        height: known_dimensions.height ?? 0.0
+                    }
+                }
+            }
+        },
+    )
+    if is_horizontal_text {
+        let padding = rect_lp_resolve_or_zero_opt(style.padding, inputs.parent_size.width, { h, b => calc_pool.eval(h, b) })
+        let border = rect_lp_resolve_or_zero_opt(style.border, inputs.parent_size.width, { h, b => calc_pool.eval(h, b) })
+        let (first, last) = compute_ahem_baselines(output.size.height, padding.top, padding.bottom, border.top, border.bottom)
+        output.baselines = Baselines { first: .Some(first), last: .Some(last) }
+    }
+    output
+}
+
+priv fn hw_definite(width: f32, height: f32) -> Size<AvailableSpace> {
+    Size { width: .Definite(width), height: .Definite(height) }
+}
+
+priv fn hw_definite_sq(size: f32) -> Size<AvailableSpace> {
+    Size { width: .Definite(size), height: .Definite(size) }
+}
+
+priv fn hw_all_insets_lpa(value: f32) -> Rect<LengthPercentageAuto> {
+    Rect.length_lpa(value)
+}
+
+// ===========================================================================
+// 1. absolute_replaced.rs (3 tests)
+// ===========================================================================
+
+priv fn hw_abs_replaced_container() -> Style {
+    Style {
+        display: .Block
+        position: .Relative
+        size: Size.from_lengths(400.0, 300.0)
+    }
+}
+
+priv fn hw_abs_replaced_layout_child(move child_style: Style) -> Layout fails { TaffyError } {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf_with_context(move child_style, TestNodeContext.aspect_ratio(100.0, 0.5))
+    let root = taffy.new_with_children(hw_abs_replaced_container(), [child])?
+    taffy.compute_layout_with_measure(root, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    taffy.layout(child)?
+}
+
+test "hw/absolute_replaced: auto_size_uses_intrinsic_size_despite_insets" {
+    let layout = hw_abs_replaced_layout_child(Style {
+        position: .Absolute
+        item_is_replaced: true
+        inset: hw_all_insets_lpa(10.0)
+    })?
+    assert layout.size == Size { width: 100.0, height: 50.0 }
+    assert layout.location == Point { x: 10.0, y: 10.0 }
+}
+
+test "hw/absolute_replaced: auto_height_uses_aspect_ratio_despite_insets" {
+    let layout = hw_abs_replaced_layout_child(Style {
+        position: .Absolute
+        item_is_replaced: true
+        inset: hw_all_insets_lpa(10.0)
+        size: Size { width: Dimension.length(200.0), height: Dimension.auto() }
+    })?
+    assert layout.size == Size { width: 200.0, height: 100.0 }
+}
+
+test "hw/absolute_replaced: non_replaced_auto_size_is_stretched_between_insets" {
+    let layout = hw_abs_replaced_layout_child(Style {
+        position: .Absolute
+        inset: hw_all_insets_lpa(10.0)
+    })?
+    assert layout.size == Size { width: 380.0, height: 280.0 }
+}
+
+// ===========================================================================
+// 2. adversarial_styles.rs (7 tests)
+// ===========================================================================
+
+test "hw/adversarial_styles: non_finite_flex_factor_terminates" {
+    let factors: [f32; 3] = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    for i in 0..3 {
+        let flex_factor = factors[i]
+        let tree = hw_new_test_tree()
+        let child = tree.new_leaf(Style { size: Size.from_lengths(10.0, 10.0) })
+        let cols: Vec<GridTemplateComponent> = [
+            .Single(TrackSizingFunction {
+                min: MinTrackSizingFunction.auto()
+                max: MaxTrackSizingFunction.fr(flex_factor)
+            })
+        ]
+        let root = tree.new_with_children(
+            Style { display: .Grid, grid_template_columns: move cols },
+            [child],
+        )?
+        tree.compute_layout(root, hw_definite_sq(100.0))?
+        let _ = tree.layout(root)?
+    }
+}
+
+test "hw/adversarial_styles: non_finite_grid_container_size_terminates" {
+    let widths: [f32; 2] = [std.f32.NAN, std.f32.INFINITY]
+    for i in 0..2 {
+        let width = widths[i]
+        let tree = hw_new_test_tree()
+        let child = tree.new_leaf(Style.default())
+        let cols: Vec<GridTemplateComponent> = [repeat_count(2, [TrackSizingFunction.fr(1.0)])]
+        let root = tree.new_with_children(
+            Style {
+                display: .Grid
+                size: Size { width: Dimension.length(width), height: Dimension.length(100.0) }
+                grid_template_columns: move cols
+            },
+            [child],
+        )?
+        tree.compute_layout(root, hw_definite_sq(100.0))?
+        let _ = tree.layout(root)?
+    }
+}
+
+test "hw/adversarial_styles: repetition_without_line_names_resolves_lines" {
+    let tree = hw_new_test_tree()
+    let child = tree.new_leaf(Style {
+        size: Size.from_lengths(5.0, 5.0)
+        grid_column: Line { start: GridPlacement.named_line("c", 1), end: .Auto }
+    })
+    let cols: Vec<GridTemplateComponent> = [
+        repeat_count(2, [TrackSizingFunction.length(10.0)]),
+        GridTemplateComponent.length(10.0),
+    ]
+    let col_names: Vec<Vec<str>> = [[], [], ["c"]]
+    let root = tree.new_with_children(
+        Style {
+            display: .Grid
+            size: Size.from_lengths(100.0, 100.0)
+            grid_template_columns: move cols
+            grid_template_column_names: move col_names
+        },
+        [child],
+    )?
+    tree.compute_layout(root, hw_definite_sq(100.0))?
+
+    // "c" is the 4th line of the grid: the line after the three 10px columns
+    assert tree.layout(child)?.location.x == 30.0
+}
+
+test "hw/adversarial_styles: zero_span_and_named_span_terminates" {
+    let dirs: [Direction; 2] = [.Ltr, .Rtl]
+    for i in 0..2 {
+        let direction = dirs[i]
+        let tree = hw_new_test_tree()
+        let child = tree.new_leaf(Style {
+            grid_column: Line {
+                start: GridPlacement.named_span("does-not-exist", 1)
+                end: GridPlacement.from_span(0)
+            }
+        })
+        let root = tree.new_with_children(Style { display: .Grid, direction }, [child])?
+        tree.compute_layout(root, hw_definite_sq(100.0))?
+        let _ = tree.layout(root)?
+    }
+}
+
+test "hw/adversarial_styles: repetition_line_name_set_count_contract" {
+    // Mirrors `repetition_with_wrong_line_name_set_count_panics` in adversarial_styles.rs:
+    // A valid `GridTemplateRepetition` must have either 0 line name sets or `tracks.len() + 1` sets.
+    // Verify the invalid shape violates `line_names.is_empty() || line_names.len() == tracks.len() + 1`
+    // and that a matching `tracks.len() + 1` repetition lays out cleanly.
+    let bad_rep = GridTemplateRepetition {
+        count: .Count(2)
+        tracks: [TrackSizingFunction.length(10.0)]
+        line_names: [["a"]]
+    }
+    assert !bad_rep.line_names.is_empty()
+    assert bad_rep.line_names.len() != bad_rep.tracks.len() + 1
+
+    let good_rep = GridTemplateRepetition {
+        count: .Count(2)
+        tracks: [TrackSizingFunction.length(10.0)]
+        line_names: [["a"], ["b"]]
+    }
+    assert good_rep.line_names.len() == good_rep.tracks.len() + 1
+
+    let tree = hw_new_test_tree()
+    let child = tree.new_leaf(Style.default())
+    let root = tree.new_with_children(
+        Style {
+            display: .Grid
+            grid_template_columns: [.Repeat(move good_rep)]
+            grid_template_column_names: [[], []]
+        },
+        [child],
+    )?
+    tree.compute_layout(root, hw_definite_sq(100.0))?
+    let _ = tree.layout(root)?
+}
+
+test "hw/adversarial_styles: small_item_in_max_size_occupied_grid_terminates" {
+    let tree = hw_new_test_tree()
+    let big = tree.new_leaf(Style {
+        grid_row: Line { start: GridPlacement.from_span(10_000), end: .Auto }
+        grid_column: Line { start: GridPlacement.from_span(10_000), end: .Auto }
+    })
+    let small = tree.new_leaf(Style {
+        grid_row: Line { start: GridPlacement.from_span(10_000), end: .Auto }
+        grid_column: Line { start: GridPlacement.from_span(1), end: .Auto }
+    })
+    let root = tree.new_with_children(
+        Style { display: .Grid, size: Size.from_lengths(100.0, 100.0) },
+        [big, small],
+    )?
+    tree.compute_layout(root, hw_definite_sq(100.0))?
+    let _ = tree.layout(root)?
+}
+
+test "hw/adversarial_styles: extreme_placements_and_spans_terminate" {
+    let tree = hw_new_test_tree()
+    let c0 = tree.new_leaf(Style {
+        grid_row: Line { start: .Auto, end: GridPlacement.from_span(2000) }
+        grid_column: Line { start: .Auto, end: GridPlacement.from_span(2000) }
+    })
+    let c1 = tree.new_leaf(Style {
+        grid_row: Line { start: GridPlacement.from_line_index(-2000), end: GridPlacement.from_line_index(2000) }
+        grid_column: Line { start: GridPlacement.from_line_index(-2000), end: GridPlacement.from_line_index(2000) }
+    })
+    let root = tree.new_with_children(
+        Style { display: .Grid, size: Size.from_lengths(100.0, 100.0) },
+        [c0, c1],
+    )?
+    tree.compute_layout(root, hw_definite_sq(100.0))?
+    let _ = tree.layout(root)?
+}
+
+// ===========================================================================
+// 3. border_and_padding.rs (4 tests)
+// ===========================================================================
+
+priv fn hw_arr_to_rect<T: std.Copy>(items: [T; 4]) -> Rect<T> {
+    Rect { left: items[0], right: items[1], top: items[2], bottom: items[3] }
+}
+
+test "hw/border_and_padding: border_on_a_single_axis_doesnt_increase_size" {
+    for i in 0..4 {
+        let taffy = hw_new_test_tree()
+        let lengths: [LengthPercentage; 4] = [LP_ZERO, LP_ZERO, LP_ZERO, LP_ZERO]
+        lengths[i] = LengthPercentage.length(10.0)
+        let node = taffy.new_leaf(Style { border: hw_arr_to_rect(lengths) })
+        taffy.compute_layout(node, hw_definite_sq(100.0))?
+        let layout = taffy.layout(node)?
+        assert layout.size.width * layout.size.height == 0.0
+    }
+}
+
+test "hw/border_and_padding: padding_on_a_single_axis_doesnt_increase_size" {
+    for i in 0..4 {
+        let taffy = hw_new_test_tree()
+        let lengths: [LengthPercentage; 4] = [LP_ZERO, LP_ZERO, LP_ZERO, LP_ZERO]
+        lengths[i] = LengthPercentage.length(10.0)
+        let node = taffy.new_leaf(Style { padding: hw_arr_to_rect(lengths) })
+        taffy.compute_layout(node, hw_definite_sq(100.0))?
+        let layout = taffy.layout(node)?
+        assert layout.size.width * layout.size.height == 0.0
+    }
+}
+
+test "hw/border_and_padding: border_and_padding_on_a_single_axis_doesnt_increase_size" {
+    for i in 0..4 {
+        let taffy = hw_new_test_tree()
+        let lengths: [LengthPercentage; 4] = [LP_ZERO, LP_ZERO, LP_ZERO, LP_ZERO]
+        lengths[i] = LengthPercentage.length(10.0)
+        let rect = hw_arr_to_rect(lengths)
+        let node = taffy.new_leaf(Style { border: rect, padding: rect })
+        taffy.compute_layout(node, hw_definite_sq(100.0))?
+        let layout = taffy.layout(node)?
+        assert layout.size.width * layout.size.height == 0.0
+    }
+}
+
+test "hw/border_and_padding: vertical_border_and_padding_percentage_values_use_available_space_correctly" {
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf(Style {
+        padding: Rect {
+            left: LengthPercentage.percent(1.0)
+            top: LengthPercentage.percent(1.0)
+            ..Rect.zero_lp()
+        }
+    })
+    taffy.compute_layout(node, hw_definite(200.0, 100.0))?
+    let layout = taffy.layout(node)?
+    assert layout.size.width == 200.0
+    assert layout.size.height == 200.0
+}
+
+// ===========================================================================
+// 4. compressible_replaced.rs (6 tests)
+// ===========================================================================
+
+priv fn hw_comp_layout_child(move container: Style, move child_style: Style) -> Layout fails { TaffyError } {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf_with_context(move child_style, TestNodeContext.aspect_ratio(150.0, 20.0 / 150.0))
+    let root = taffy.new_with_children(move container, [child])?
+    taffy.compute_layout_with_measure(root, Size.max_content_avail()) { inp, nid, mut ctx, st, pool =>
+        hw_test_measure_function(inp, nid, mut ctx, st, pool)
+    }?
+    taffy.layout(child)?
+}
+
+priv fn hw_comp_block_container() -> Style {
+    Style { display: .Block, size: Size { width: Dimension.length(400.0), height: Dimension.auto() } }
+}
+
+priv fn hw_comp_positioned_container() -> Style {
+    Style { display: .Block, position: .Relative, size: Size.from_lengths(400.0, 300.0) }
+}
+
+priv fn hw_grid_item_width_with_percent_max_width(replaced: bool, compressible_replaced: bool) -> f32 fails { TaffyError } {
+    let container = Style {
+        display: .Grid
+        size: Size { width: Dimension.length(0.0), height: Dimension.auto() }
+        grid_template_columns: [GridTemplateComponent.fr(1.0)]
+    }
+    let child = Style {
+        item_is_replaced: replaced
+        item_is_compressible_replaced: compressible_replaced
+        size: Size.from_lengths(100.0, 20.0)
+        min_size: Size { width: LengthPercentageAuto.length(0.0), height: LengthPercentageAuto.auto() }
+        max_size: Size { width: LengthPercentageAuto.percent(1.0), height: LengthPercentageAuto.auto() }
+    }
+    hw_comp_layout_child(move container, move child)?.size.width
+}
+
+test "hw/compressible_replaced: block_level_auto_width_uses_intrinsic_size" {
+    let layout = hw_comp_layout_child(
+        hw_comp_block_container(),
+        Style { display: .Block, item_is_compressible_replaced: true },
+    )?
+    assert layout.size == Size { width: 150.0, height: 20.0 }
+}
+
+test "hw/compressible_replaced: block_level_justify_self_stretch_stretches" {
+    let layout = hw_comp_layout_child(
+        hw_comp_block_container(),
+        Style {
+            display: .Block
+            item_is_compressible_replaced: true
+            justify_self: .Some(ALIGN_ITEMS_STRETCH)
+        },
+    )?
+    assert layout.size.width == 400.0
+}
+
+test "hw/compressible_replaced: absolute_auto_size_is_stretched_between_insets" {
+    let layout = hw_comp_layout_child(
+        hw_comp_positioned_container(),
+        Style {
+            position: .Absolute
+            item_is_compressible_replaced: true
+            inset: hw_all_insets_lpa(10.0)
+        },
+    )?
+    assert layout.size == Size { width: 380.0, height: 280.0 }
+    assert layout.location == Point { x: 10.0, y: 10.0 }
+}
+
+test "hw/compressible_replaced: grid_percent_max_width_does_not_compress_minimum_contribution" {
+    assert hw_grid_item_width_with_percent_max_width(false, true)? == 100.0
+}
+
+test "hw/compressible_replaced: grid_percent_max_width_compresses_replaced_minimum_contribution" {
+    assert hw_grid_item_width_with_percent_max_width(true, false)? == 0.0
+}
+
+test "hw/compressible_replaced: replaced_implies_compressible_replaced" {
+    let s1 = Style { item_is_replaced: true }
+    assert s1.is_compressible_replaced()
+    assert s1.is_replaced()
+    let s2 = Style { item_is_compressible_replaced: true }
+    assert s2.is_compressible_replaced()
+    assert !s2.is_replaced()
+}
+
+// ===========================================================================
+// 5. initial_containing_block.rs (5 tests)
+// ===========================================================================
+
+priv const HW_ICB_VIEWPORT: Size<AvailableSpace> = Size {
+    width: AvailableSpace.Definite(800.0)
+    height: AvailableSpace.Definite(600.0)
+}
+
+priv fn hw_icb_root_style() -> Style {
+    Style {
+        display: .Block
+        margin: Rect {
+            left: LengthPercentageAuto.length(10.0)
+            right: LengthPercentageAuto.length(10.0)
+            top: LengthPercentageAuto.length(20.0)
+            bottom: LengthPercentageAuto.length(20.0)
+        }
+        border: Rect.length_lp(5.0)
+    }
+}
+
+priv fn hw_icb_oof_style(position: Position, inset: Rect<LengthPercentageAuto>, size: Size<Dimension>) -> Style {
+    Style { position, inset, size }
+}
+
+test "hw/initial_containing_block: root_is_placed_at_its_margin" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let root = tree.new_leaf(hw_icb_root_style())
+    tree.compute_layout(root, HW_ICB_VIEWPORT)?
+    let layout = tree.layout(root)?
+    assert layout.location == Point { x: 10.0, y: 20.0 }
+    assert layout.size.width == 780.0
+}
+
+test "hw/initial_containing_block: inset_zero_fills_viewport" {
+    let positions: [Position; 2] = [.Absolute, .Fixed]
+    for i in 0..2 {
+        let position = positions[i]
+        let tree: TaffyTree<()> = TaffyTree.new()
+        let oof = tree.new_leaf(hw_icb_oof_style(position, Rect.length_lpa(0.0), Size.auto_dim()))
+        let root = tree.new_with_children(hw_icb_root_style(), [oof])?
+        tree.compute_layout(root, HW_ICB_VIEWPORT)?
+        let layout = tree.layout(oof)?
+        assert layout.location == Point { x: -10.0, y: -20.0 }
+        assert layout.size == Size { width: 800.0, height: 600.0 }
+    }
+}
+
+test "hw/initial_containing_block: bottom_right_insets_resolve_against_viewport" {
+    let positions: [Position; 2] = [.Absolute, .Fixed]
+    for i in 0..2 {
+        let position = positions[i]
+        let tree: TaffyTree<()> = TaffyTree.new()
+        let oof = tree.new_leaf(hw_icb_oof_style(
+            position,
+            Rect {
+                left: LengthPercentageAuto.auto()
+                top: LengthPercentageAuto.auto()
+                right: LengthPercentageAuto.length(0.0)
+                bottom: LengthPercentageAuto.length(0.0)
+            },
+            Size.from_lengths(50.0, 50.0),
+        ))
+        let root = tree.new_with_children(hw_icb_root_style(), [oof])?
+        tree.compute_layout(root, HW_ICB_VIEWPORT)?
+        let layout = tree.layout(oof)?
+        assert layout.location == Point { x: 800.0 - 50.0 - 10.0, y: 600.0 - 50.0 - 20.0 }
+    }
+}
+
+test "hw/initial_containing_block: static_position_is_unaffected" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let oof = tree.new_leaf(hw_icb_oof_style(.Absolute, Rect.auto_lpa(), Size.from_lengths(50.0, 50.0)))
+    let root = tree.new_with_children(hw_icb_root_style(), [oof])?
+    tree.compute_layout(root, HW_ICB_VIEWPORT)?
+    assert tree.layout(oof)?.location == Point { x: 5.0, y: 5.0 }
+}
+
+test "hw/initial_containing_block: fixed_root_is_positioned_by_its_insets" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let root = tree.new_leaf(Style {
+        display: .Block
+        position: .Fixed
+        inset: Rect {
+            left: LengthPercentageAuto.auto()
+            top: LengthPercentageAuto.percent(0.1)
+            right: LengthPercentageAuto.length(10.0)
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(100.0, 50.0)
+    })
+    tree.compute_layout(root, HW_ICB_VIEWPORT)?
+    let layout = tree.layout(root)?
+    assert layout.location == Point { x: 800.0 - 100.0 - 10.0, y: 60.0 }
+    assert layout.size == Size { width: 100.0, height: 50.0 }
+}
+
+// ===========================================================================
+// 6. min_max_overrides.rs (3 tests)
+// ===========================================================================
+
+test "hw/min_max_overrides: min_overrides_max" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(50.0, 50.0)
+        min_size: Size { width: LengthPercentageAuto.length(100.0), height: LengthPercentageAuto.length(100.0) }
+        max_size: Size { width: LengthPercentageAuto.length(10.0), height: LengthPercentageAuto.length(10.0) }
+    })
+    taffy.compute_layout(child, hw_definite_sq(100.0))?
+    assert taffy.layout(child)?.size == Size { width: 100.0, height: 100.0 }
+}
+
+test "hw/min_max_overrides: max_overrides_size" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(50.0, 50.0)
+        max_size: Size { width: LengthPercentageAuto.length(10.0), height: LengthPercentageAuto.length(10.0) }
+    })
+    taffy.compute_layout(child, hw_definite_sq(100.0))?
+    assert taffy.layout(child)?.size == Size { width: 10.0, height: 10.0 }
+}
+
+test "hw/min_max_overrides: min_overrides_size" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(50.0, 50.0)
+        min_size: Size { width: LengthPercentageAuto.length(100.0), height: LengthPercentageAuto.length(100.0) }
+    })
+    taffy.compute_layout(child, hw_definite_sq(100.0))?
+    assert taffy.layout(child)?.size == Size { width: 100.0, height: 100.0 }
+}
+
+// ===========================================================================
+// 7. negative_available_space.rs (3 tests)
+// ===========================================================================
+
+priv fn hw_is_neg_opt(v: Option<f32>) -> bool {
+    match v {
+        .Some(x) => x < 0.0
+        .None => false
+    }
+}
+
+priv fn hw_is_neg_avail(a: AvailableSpace) -> bool {
+    match a {
+        .Definite(x) => x < 0.0
+        _ => false
+    }
+}
+
+priv fn hw_layout_with_oversized_margins(
+    display: Display,
+    flex_direction: FlexDirection,
+) -> (f32, u64) fails { TaffyError } {
+    let taffy = hw_new_test_tree()
+    let leaf = taffy.new_leaf_with_context(
+        Style {
+            margin: Rect {
+                left: LengthPercentageAuto.length(30.0)
+                right: LengthPercentageAuto.length(10.0)
+                top: LengthPercentageAuto.zero()
+                bottom: LengthPercentageAuto.zero()
+            }
+            size: Size.auto_dim()
+        },
+        TestNodeContext.zero(),
+    )
+    let root = taffy.new_with_children(
+        Style {
+            display
+            flex_direction
+            size: Size { width: Dimension.length(20.0), height: Dimension.auto() }
+            grid_template_columns: [GridTemplateComponent.length(20.0)]
+        },
+        [leaf],
+    )?
+
+    let negative_count: u64 = 0
+    taffy.compute_layout_with_measure(root, Size.max_content_avail()) { inputs, node_id, mut ctx, style, pool =>
+        let known = inputs.known_dimensions
+        let avail = inputs.available_space
+        if hw_is_neg_opt(known.width)
+            || hw_is_neg_opt(known.height)
+            || hw_is_neg_avail(avail.width)
+            || hw_is_neg_avail(avail.height)
+        {
+            negative_count += 1
+        }
+        hw_test_measure_function(inputs, node_id, mut ctx, style, pool)
+    }?
+
+    (taffy.layout(leaf)?.size.width, negative_count)
+}
+
+test "hw/negative_available_space: block_child_margins_exceed_container_width" {
+    let (leaf_width, neg) = hw_layout_with_oversized_margins(.Block, .Row)?
+    assert neg == 0
+    assert leaf_width == 0.0
+}
+
+test "hw/negative_available_space: flex_column_child_margins_exceed_container_width" {
+    let (leaf_width, neg) = hw_layout_with_oversized_margins(.Flex, .Column)?
+    assert neg == 0
+    assert leaf_width == 0.0
+}
+
+test "hw/negative_available_space: grid_child_margins_exceed_container_width" {
+    let (leaf_width, neg) = hw_layout_with_oversized_margins(.Grid, .Row)?
+    assert neg == 0
+    assert leaf_width == 0.0
+}
+
+// ===========================================================================
+// 8. position.rs (2 tests)
+// ===========================================================================
+
+priv fn hw_pos_leaf_with_inset(position: Position, display: Display) -> Layout fails { TaffyError } {
+    let taffy: TaffyTree<()> = TaffyTree.new()
+    let child = taffy.new_leaf(Style {
+        position
+        size: Size.from_lengths(10.0, 10.0)
+        inset: Rect {
+            left: LengthPercentageAuto.length(5.0)
+            right: LengthPercentageAuto.auto()
+            top: LengthPercentageAuto.length(7.0)
+            bottom: LengthPercentageAuto.auto()
+        }
+    })
+    let root = taffy.new_with_children(
+        Style { display, size: Size.from_lengths(100.0, 100.0) },
+        [child],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    taffy.layout(child)?
+}
+
+test "hw/position: static_and_sticky_ignore_inset" {
+    let displays: [Display; 3] = [.Block, .Flex, .Grid]
+    let ignored_positions: [Position; 2] = [.Static, .Sticky]
+    for di in 0..3 {
+        let display = displays[di]
+        for pi in 0..2 {
+            let layout = hw_pos_leaf_with_inset(ignored_positions[pi], display)?
+            assert layout.location == Point { x: 0.0, y: 0.0 }
+        }
+        let rel_layout = hw_pos_leaf_with_inset(.Relative, display)?
+        assert rel_layout.location == Point { x: 5.0, y: 7.0 }
+    }
+}
+
+test "hw/position: sticky_is_positioned_but_in_flow" {
+    assert Position.Sticky.is_positioned()
+    assert !Position.Sticky.is_out_of_flow()
+    assert !Position.Static.is_positioned()
+}
+
+// ===========================================================================
+// 9. root_constraints.rs (4 tests)
+// ===========================================================================
+
+test "hw/root_constraints: root_with_percentage_size" {
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf(Style { size: Size.from_percent(1.0, 1.0) })
+    taffy.compute_layout(node, hw_definite(100.0, 200.0))?
+    let layout = taffy.layout(node)?
+    assert layout.size.width == 100.0
+    assert layout.size.height == 200.0
+}
+
+test "hw/root_constraints: root_with_no_size" {
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf(Style.default())
+    taffy.compute_layout(node, hw_definite_sq(100.0))?
+    let layout = taffy.layout(node)?
+    assert layout.size.width == 0.0
+    assert layout.size.height == 0.0
+}
+
+test "hw/root_constraints: root_with_larger_size" {
+    let taffy = hw_new_test_tree()
+    let node = taffy.new_leaf(Style { size: Size.from_lengths(200.0, 200.0) })
+    taffy.compute_layout(node, hw_definite_sq(100.0))?
+    let layout = taffy.layout(node)?
+    assert layout.size.width == 200.0
+    assert layout.size.height == 200.0
+}
+
+test "hw/root_constraints: root_padding_and_border_larger_than_definite_size" {
+    let tree: TaffyTree<()> = TaffyTree.with_capacity(16)
+    let child = tree.new_leaf(Style.default())
+    let root = tree.new_with_children(
+        Style {
+            size: Size.from_lengths(10.0, 10.0)
+            padding: Rect.length_lp(10.0)
+            border: Rect.length_lp(10.0)
+        },
+        [child],
+    )?
+    tree.compute_layout(root, Size.max_content_avail())?
+    let layout = tree.layout(root)?
+    assert layout.size.width == 40.0
+    assert layout.size.height == 40.0
+}
+
+// ===========================================================================
+// 10. rounding.rs (1 test)
+// ===========================================================================
+
+test "hw/rounding: rounding_doesnt_leave_gaps" {
+    let taffy = hw_new_test_tree()
+    let w_square = Size.from_lengths(100.3, 100.3)
+    let child_a = taffy.new_leaf(Style { size: w_square })
+    let child_b = taffy.new_leaf(Style { size: w_square })
+    let root_node = taffy.new_with_children(
+        Style {
+            size: Size.from_lengths(963.3333, 1000.0)
+            justify_content: ALIGN_CONTENT_CENTER
+        },
+        [child_a, child_b],
+    )?
+    taffy.compute_layout(root_node, Size.max_content_avail())?
+    let _ = taffy.print_tree_to_str(root_node)
+    let layout_a = taffy.layout(child_a)?
+    let layout_b = taffy.layout(child_b)?
+    assert layout_a.location.x + layout_a.size.width == layout_b.location.x
+}
+
+// ===========================================================================
+// 11. safe_alignment.rs (10 tests)
+// ===========================================================================
+
+test "hw/safe_alignment: grid_safe_align_self_falls_back_to_start_on_overflow" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(50.0, 150.0)
+        align_self: .Some(ALIGN_ITEMS_SAFE_END)
+    })
+    let root = taffy.new_with_children(
+        Style {
+            display: .Grid
+            size: Size.from_lengths(100.0, 100.0)
+            grid_template_rows: [GridTemplateComponent.length(100.0)]
+            grid_template_columns: [GridTemplateComponent.length(100.0)]
+        },
+        [child],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child)?.location.y == 0.0
+}
+
+test "hw/safe_alignment: grid_safe_align_self_behaves_as_end_when_no_overflow" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(50.0, 40.0)
+        align_self: .Some(ALIGN_ITEMS_SAFE_END)
+    })
+    let root = taffy.new_with_children(
+        Style {
+            display: .Grid
+            size: Size.from_lengths(100.0, 100.0)
+            grid_template_rows: [GridTemplateComponent.length(100.0)]
+            grid_template_columns: [GridTemplateComponent.length(100.0)]
+        },
+        [child],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child)?.location.y == 60.0
+}
+
+test "hw/safe_alignment: grid_unsafe_align_self_keeps_overflowing_position" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(50.0, 150.0)
+        align_self: .Some(ALIGN_ITEMS_END)
+    })
+    let root = taffy.new_with_children(
+        Style {
+            display: .Grid
+            size: Size.from_lengths(100.0, 100.0)
+            grid_template_rows: [GridTemplateComponent.length(100.0)]
+            grid_template_columns: [GridTemplateComponent.length(100.0)]
+        },
+        [child],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child)?.location.y == -50.0
+}
+
+test "hw/safe_alignment: grid_safe_justify_self_falls_back_to_start_on_overflow" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(150.0, 50.0)
+        justify_self: .Some(ALIGN_ITEMS_SAFE_END)
+    })
+    let root = taffy.new_with_children(
+        Style {
+            display: .Grid
+            size: Size.from_lengths(100.0, 100.0)
+            grid_template_rows: [GridTemplateComponent.length(100.0)]
+            grid_template_columns: [GridTemplateComponent.length(100.0)]
+        },
+        [child],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child)?.location.x == 0.0
+}
+
+test "hw/safe_alignment: grid_safe_justify_self_rtl_falls_back_to_rtl_start_edge" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(150.0, 50.0)
+        justify_self: .Some(ALIGN_ITEMS_SAFE_END)
+    })
+    let root = taffy.new_with_children(
+        Style {
+            display: .Grid
+            direction: .Rtl
+            size: Size.from_lengths(100.0, 100.0)
+            grid_template_rows: [GridTemplateComponent.length(100.0)]
+            grid_template_columns: [GridTemplateComponent.length(100.0)]
+        },
+        [child],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child)?.location.x == -50.0
+}
+
+test "hw/safe_alignment: grid_safe_align_content_overflow_falls_back_to_start" {
+    let taffy = hw_new_test_tree()
+    let child_a = taffy.new_leaf(Style { size: Size.from_lengths(40.0, 80.0) })
+    let child_b = taffy.new_leaf(Style { size: Size.from_lengths(40.0, 80.0) })
+    let root = taffy.new_with_children(
+        Style {
+            display: .Grid
+            size: Size.from_lengths(100.0, 100.0)
+            grid_template_rows: [GridTemplateComponent.length(80.0), GridTemplateComponent.length(80.0)]
+            grid_template_columns: [GridTemplateComponent.length(40.0)]
+            align_content: ALIGN_CONTENT_SAFE_END
+        },
+        [child_a, child_b],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child_a)?.location.y == 0.0
+}
+
+test "hw/safe_alignment: flex_safe_align_self_falls_back_to_start_on_overflow" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(50.0, 150.0)
+        align_self: .Some(ALIGN_ITEMS_SAFE_END)
+    })
+    let root = taffy.new_with_children(
+        Style { display: .Flex, size: Size.from_lengths(100.0, 100.0) },
+        [child],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child)?.location.y == 0.0
+}
+
+test "hw/safe_alignment: flex_unsafe_align_self_keeps_overflowing_position" {
+    let taffy = hw_new_test_tree()
+    let child = taffy.new_leaf(Style {
+        size: Size.from_lengths(50.0, 150.0)
+        align_self: .Some(ALIGN_ITEMS_END)
+    })
+    let root = taffy.new_with_children(
+        Style { display: .Flex, size: Size.from_lengths(100.0, 100.0) },
+        [child],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child)?.location.y == -50.0
+}
+
+test "hw/safe_alignment: flex_safe_justify_content_falls_back_to_start_on_overflow" {
+    let taffy = hw_new_test_tree()
+    let child_a = taffy.new_leaf(Style { size: Size.from_lengths(80.0, 50.0) })
+    let child_b = taffy.new_leaf(Style { size: Size.from_lengths(80.0, 50.0) })
+    let root = taffy.new_with_children(
+        Style {
+            display: .Flex
+            size: Size.from_lengths(100.0, 100.0)
+            justify_content: ALIGN_CONTENT_SAFE_END
+        },
+        [child_a, child_b],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child_a)?.location.x == 0.0
+}
+
+test "hw/safe_alignment: flex_safe_align_content_falls_back_to_start_on_multiline_overflow" {
+    let taffy = hw_new_test_tree()
+    let child_a = taffy.new_leaf(Style { size: Size.from_lengths(60.0, 80.0) })
+    let child_b = taffy.new_leaf(Style { size: Size.from_lengths(60.0, 80.0) })
+    let root = taffy.new_with_children(
+        Style {
+            display: .Flex
+            flex_wrap: .Wrap
+            size: Size.from_lengths(100.0, 100.0)
+            align_content: ALIGN_CONTENT_SAFE_END
+        },
+        [child_a, child_b],
+    )?
+    taffy.compute_layout(root, Size.max_content_avail())?
+    assert taffy.layout(child_a)?.location.y == 0.0
+}

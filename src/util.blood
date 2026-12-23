@@ -1,0 +1,727 @@
+namespace taffy
+
+// ---------------------------------------------------------------------------
+// Float math helpers (exact Taffy v0.17.0 semantics)
+// ---------------------------------------------------------------------------
+
+/// Returns the smallest of two `f32` values (IEEE-754 minimumNumber: NaN loses to number).
+pub fn f32_min(a: f32, b: f32) -> f32 {
+    std.f32.min(a, b)
+}
+
+/// Returns the largest of two `f32` values (IEEE-754 maximumNumber: NaN loses to number).
+pub fn f32_max(a: f32, b: f32) -> f32 {
+    std.f32.max(a, b)
+}
+
+/// Returns the absolute value of an `f32`.
+pub fn f32_abs(x: f32) -> f32 {
+    std.f32.abs(x)
+}
+
+/// Rounds to the nearest whole number matching Taffy's `sys::round` (`floor(x + 0.5)`).
+pub fn f32_round(x: f32) -> f32 {
+    std.f32.floor(x + 0.5)
+}
+
+/// Rounds down to the nearest whole number.
+pub fn f32_floor(x: f32) -> f32 {
+    std.f32.floor(x)
+}
+
+/// Rounds up to the nearest whole number.
+pub fn f32_ceil(x: f32) -> f32 {
+    std.f32.ceil(x)
+}
+
+/// Returns true if `x` is NaN.
+pub fn f32_is_nan(x: f32) -> bool {
+    std.f32.is_nan(x)
+}
+
+/// Returns true if `x` is neither infinite nor NaN.
+pub fn f32_is_finite(x: f32) -> bool {
+    std.f32.is_finite(x)
+}
+
+/// Returns true if `x` is positive or negative infinity.
+pub fn f32_is_infinite(x: f32) -> bool {
+    std.f32.is_infinite(x)
+}
+
+/// Returns `x` with the sign bit of `y`.
+pub fn f32_copysign(x: f32, y: f32) -> f32 {
+    std.f32.copysign(x, y)
+}
+
+/// Returns true if the sign bit of `x` is set (including `-0.0`).
+pub fn f32_is_sign_negative(x: f32) -> bool {
+    (x.to_bits() & 0x8000_0000u32) != 0
+}
+
+/// Returns true if the sign bit of `x` is clear (including `+0.0`).
+pub fn f32_is_sign_positive(x: f32) -> bool {
+    (x.to_bits() & 0x8000_0000u32) == 0
+}
+
+/// CSS clamp: `max(lo, min(x, hi))` (min wins over max if `lo > hi`).
+pub fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    f32_max(lo, f32_min(x, hi))
+}
+
+/// Option fallback: returns `a` if `.Some`, otherwise `b`.
+pub fn opt_or<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
+    if a is .Some(_) { move a } else { move b }
+}
+
+/// Default no-op calc resolver for contexts without `calc()`.
+pub fn no_calc(_handle: CalcHandle, _basis: f32) -> f32 {
+    0.0
+}
+
+// ---------------------------------------------------------------------------
+// MaybeMath — Option<f32> with Option<f32>
+// ---------------------------------------------------------------------------
+
+pub fn maybe_min(lhs: Option<f32>, rhs: Option<f32>) -> Option<f32> {
+    match (lhs, rhs) {
+        (.Some(l), .Some(r)) => .Some(f32_min(l, r))
+        (.Some(l), .None) => .Some(l)
+        _ => .None
+    }
+}
+
+pub fn maybe_max(lhs: Option<f32>, rhs: Option<f32>) -> Option<f32> {
+    match (lhs, rhs) {
+        (.Some(l), .Some(r)) => .Some(f32_max(l, r))
+        (.Some(l), .None) => .Some(l)
+        _ => .None
+    }
+}
+
+pub fn maybe_clamp(lhs: Option<f32>, min_val: Option<f32>, max_val: Option<f32>) -> Option<f32> {
+    match (lhs, min_val, max_val) {
+        (.Some(base), .Some(lo), .Some(hi)) => .Some(f32_max(f32_min(base, hi), lo))
+        (.Some(base), .None, .Some(hi)) => .Some(f32_min(base, hi))
+        (.Some(base), .Some(lo), .None) => .Some(f32_max(base, lo))
+        (.Some(base), .None, .None) => .Some(base)
+        _ => .None
+    }
+}
+
+pub fn maybe_add(lhs: Option<f32>, rhs: Option<f32>) -> Option<f32> {
+    match (lhs, rhs) {
+        (.Some(l), .Some(r)) => .Some(l + r)
+        (.Some(l), .None) => .Some(l)
+        _ => .None
+    }
+}
+
+pub fn maybe_sub(lhs: Option<f32>, rhs: Option<f32>) -> Option<f32> {
+    match (lhs, rhs) {
+        (.Some(l), .Some(r)) => .Some(l - r)
+        (.Some(l), .None) => .Some(l)
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MaybeMath — Option<f32> with f32
+// ---------------------------------------------------------------------------
+
+pub fn opt_maybe_min_f32(lhs: Option<f32>, rhs: f32) -> Option<f32> {
+    match lhs {
+        .Some(v) => .Some(f32_min(v, rhs))
+        .None => .None
+    }
+}
+
+pub fn opt_maybe_max_f32(lhs: Option<f32>, rhs: f32) -> Option<f32> {
+    match lhs {
+        .Some(v) => .Some(f32_max(v, rhs))
+        .None => .None
+    }
+}
+
+pub fn opt_maybe_clamp_f32(lhs: Option<f32>, min_val: f32, max_val: f32) -> Option<f32> {
+    match lhs {
+        .Some(v) => .Some(f32_max(f32_min(v, max_val), min_val))
+        .None => .None
+    }
+}
+
+pub fn opt_maybe_add_f32(lhs: Option<f32>, rhs: f32) -> Option<f32> {
+    match lhs {
+        .Some(v) => .Some(v + rhs)
+        .None => .None
+    }
+}
+
+pub fn opt_maybe_sub_f32(lhs: Option<f32>, rhs: f32) -> Option<f32> {
+    match lhs {
+        .Some(v) => .Some(v - rhs)
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MaybeMath — f32 with Option<f32>
+// ---------------------------------------------------------------------------
+
+pub fn f32_maybe_min(lhs: f32, rhs: Option<f32>) -> f32 {
+    match rhs {
+        .Some(v) => f32_min(lhs, v)
+        .None => lhs
+    }
+}
+
+pub fn f32_maybe_max(lhs: f32, rhs: Option<f32>) -> f32 {
+    match rhs {
+        .Some(v) => f32_max(lhs, v)
+        .None => lhs
+    }
+}
+
+pub fn f32_maybe_clamp(lhs: f32, min_val: Option<f32>, max_val: Option<f32>) -> f32 {
+    match (min_val, max_val) {
+        (.Some(lo), .Some(hi)) => f32_max(f32_min(lhs, hi), lo)
+        (.None, .Some(hi)) => f32_min(lhs, hi)
+        (.Some(lo), .None) => f32_max(lhs, lo)
+        (.None, .None) => lhs
+    }
+}
+
+pub fn f32_maybe_add(lhs: f32, rhs: Option<f32>) -> f32 {
+    match rhs {
+        .Some(v) => lhs + v
+        .None => lhs
+    }
+}
+
+pub fn f32_maybe_sub(lhs: f32, rhs: Option<f32>) -> f32 {
+    match rhs {
+        .Some(v) => lhs - v
+        .None => lhs
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MaybeMath — AvailableSpace with f32 and Option<f32>
+// ---------------------------------------------------------------------------
+
+pub fn AvailableSpace.maybe_min_f32(a: AvailableSpace, rhs: f32) -> AvailableSpace {
+    match a {
+        .Definite(v) => .Definite(f32_min(v, rhs))
+        .MinContent => .Definite(rhs)
+        .MaxContent => .Definite(rhs)
+    }
+}
+
+pub fn AvailableSpace.maybe_max_f32(a: AvailableSpace, rhs: f32) -> AvailableSpace {
+    match a {
+        .Definite(v) => .Definite(f32_max(v, rhs))
+        .MinContent => .MinContent
+        .MaxContent => .MaxContent
+    }
+}
+
+pub fn AvailableSpace.maybe_clamp_f32(a: AvailableSpace, min_val: f32, max_val: f32) -> AvailableSpace {
+    match a {
+        .Definite(v) => .Definite(f32_max(f32_min(v, max_val), min_val))
+        .MinContent => .MinContent
+        .MaxContent => .MaxContent
+    }
+}
+
+pub fn AvailableSpace.maybe_add_f32(a: AvailableSpace, rhs: f32) -> AvailableSpace {
+    match a {
+        .Definite(v) => .Definite(v + rhs)
+        .MinContent => .MinContent
+        .MaxContent => .MaxContent
+    }
+}
+
+pub fn AvailableSpace.maybe_sub_f32(a: AvailableSpace, rhs: f32) -> AvailableSpace {
+    match a {
+        .Definite(v) => .Definite(v - rhs)
+        .MinContent => .MinContent
+        .MaxContent => .MaxContent
+    }
+}
+
+pub fn AvailableSpace.maybe_min(a: AvailableSpace, rhs: Option<f32>) -> AvailableSpace {
+    match (a, rhs) {
+        (.Definite(v), .Some(r)) => .Definite(f32_min(v, r))
+        (.Definite(v), .None) => .Definite(v)
+        (.MinContent, .Some(r)) => .Definite(r)
+        (.MinContent, .None) => .MinContent
+        (.MaxContent, .Some(r)) => .Definite(r)
+        (.MaxContent, .None) => .MaxContent
+    }
+}
+
+pub fn AvailableSpace.maybe_max(a: AvailableSpace, rhs: Option<f32>) -> AvailableSpace {
+    match (a, rhs) {
+        (.Definite(v), .Some(r)) => .Definite(f32_max(v, r))
+        (.Definite(v), .None) => .Definite(v)
+        (.MinContent, _) => .MinContent
+        (.MaxContent, _) => .MaxContent
+    }
+}
+
+pub fn AvailableSpace.maybe_clamp(a: AvailableSpace, min_val: Option<f32>, max_val: Option<f32>) -> AvailableSpace {
+    match (a, min_val, max_val) {
+        (.Definite(v), .Some(lo), .Some(hi)) => .Definite(f32_max(f32_min(v, hi), lo))
+        (.Definite(v), .None, .Some(hi)) => .Definite(f32_min(v, hi))
+        (.Definite(v), .Some(lo), .None) => .Definite(f32_max(v, lo))
+        (.Definite(v), .None, .None) => .Definite(v)
+        (.MinContent, _, _) => .MinContent
+        (.MaxContent, _, _) => .MaxContent
+    }
+}
+
+pub fn AvailableSpace.maybe_add(a: AvailableSpace, rhs: Option<f32>) -> AvailableSpace {
+    match (a, rhs) {
+        (.Definite(v), .Some(r)) => .Definite(v + r)
+        (.Definite(v), .None) => .Definite(v)
+        (.MinContent, _) => .MinContent
+        (.MaxContent, _) => .MaxContent
+    }
+}
+
+pub fn AvailableSpace.maybe_sub(a: AvailableSpace, rhs: Option<f32>) -> AvailableSpace {
+    match (a, rhs) {
+        (.Definite(v), .Some(r)) => .Definite(v - r)
+        (.Definite(v), .None) => .Definite(v)
+        (.MinContent, _) => .MinContent
+        (.MaxContent, _) => .MaxContent
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MaybeMath — Size<Option<f32>>, Size<f32>, Size<AvailableSpace>
+// ---------------------------------------------------------------------------
+
+pub fn size_opt_maybe_min(a: Size<Option<f32>>, b: Size<Option<f32>>) -> Size<Option<f32>> {
+    Size { width: maybe_min(a.width, b.width), height: maybe_min(a.height, b.height) }
+}
+
+pub fn size_opt_maybe_max(a: Size<Option<f32>>, b: Size<Option<f32>>) -> Size<Option<f32>> {
+    Size { width: maybe_max(a.width, b.width), height: maybe_max(a.height, b.height) }
+}
+
+pub fn size_opt_maybe_clamp(a: Size<Option<f32>>, lo: Size<Option<f32>>, hi: Size<Option<f32>>) -> Size<Option<f32>> {
+    Size { width: maybe_clamp(a.width, lo.width, hi.width), height: maybe_clamp(a.height, lo.height, hi.height) }
+}
+
+pub fn size_opt_maybe_add(a: Size<Option<f32>>, b: Size<Option<f32>>) -> Size<Option<f32>> {
+    Size { width: maybe_add(a.width, b.width), height: maybe_add(a.height, b.height) }
+}
+
+pub fn size_opt_maybe_sub(a: Size<Option<f32>>, b: Size<Option<f32>>) -> Size<Option<f32>> {
+    Size { width: maybe_sub(a.width, b.width), height: maybe_sub(a.height, b.height) }
+}
+
+pub fn size_opt_maybe_min_f32(a: Size<Option<f32>>, b: Size<f32>) -> Size<Option<f32>> {
+    Size { width: opt_maybe_min_f32(a.width, b.width), height: opt_maybe_min_f32(a.height, b.height) }
+}
+
+pub fn size_opt_maybe_max_f32(a: Size<Option<f32>>, b: Size<f32>) -> Size<Option<f32>> {
+    Size { width: opt_maybe_max_f32(a.width, b.width), height: opt_maybe_max_f32(a.height, b.height) }
+}
+
+pub fn size_opt_maybe_clamp_f32(a: Size<Option<f32>>, lo: Size<f32>, hi: Size<f32>) -> Size<Option<f32>> {
+    Size { width: opt_maybe_clamp_f32(a.width, lo.width, hi.width), height: opt_maybe_clamp_f32(a.height, lo.height, hi.height) }
+}
+
+pub fn size_opt_maybe_add_f32(a: Size<Option<f32>>, b: Size<f32>) -> Size<Option<f32>> {
+    Size { width: opt_maybe_add_f32(a.width, b.width), height: opt_maybe_add_f32(a.height, b.height) }
+}
+
+pub fn size_opt_maybe_sub_f32(a: Size<Option<f32>>, b: Size<f32>) -> Size<Option<f32>> {
+    Size { width: opt_maybe_sub_f32(a.width, b.width), height: opt_maybe_sub_f32(a.height, b.height) }
+}
+
+pub fn size_f32_maybe_min(a: Size<f32>, b: Size<Option<f32>>) -> Size<f32> {
+    Size { width: f32_maybe_min(a.width, b.width), height: f32_maybe_min(a.height, b.height) }
+}
+
+pub fn size_f32_maybe_max(a: Size<f32>, b: Size<Option<f32>>) -> Size<f32> {
+    Size { width: f32_maybe_max(a.width, b.width), height: f32_maybe_max(a.height, b.height) }
+}
+
+pub fn size_f32_maybe_clamp(a: Size<f32>, lo: Size<Option<f32>>, hi: Size<Option<f32>>) -> Size<f32> {
+    Size { width: f32_maybe_clamp(a.width, lo.width, hi.width), height: f32_maybe_clamp(a.height, lo.height, hi.height) }
+}
+
+pub fn size_f32_maybe_add(a: Size<f32>, b: Size<Option<f32>>) -> Size<f32> {
+    Size { width: f32_maybe_add(a.width, b.width), height: f32_maybe_add(a.height, b.height) }
+}
+
+pub fn size_f32_maybe_sub(a: Size<f32>, b: Size<Option<f32>>) -> Size<f32> {
+    Size { width: f32_maybe_sub(a.width, b.width), height: f32_maybe_sub(a.height, b.height) }
+}
+
+pub fn size_avail_maybe_min(a: Size<AvailableSpace>, b: Size<Option<f32>>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_min(b.width), height: a.height.maybe_min(b.height) }
+}
+
+pub fn size_avail_maybe_max(a: Size<AvailableSpace>, b: Size<Option<f32>>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_max(b.width), height: a.height.maybe_max(b.height) }
+}
+
+pub fn size_avail_maybe_clamp(a: Size<AvailableSpace>, lo: Size<Option<f32>>, hi: Size<Option<f32>>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_clamp(lo.width, hi.width), height: a.height.maybe_clamp(lo.height, hi.height) }
+}
+
+pub fn size_avail_maybe_add(a: Size<AvailableSpace>, b: Size<Option<f32>>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_add(b.width), height: a.height.maybe_add(b.height) }
+}
+
+pub fn size_avail_maybe_sub(a: Size<AvailableSpace>, b: Size<Option<f32>>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_sub(b.width), height: a.height.maybe_sub(b.height) }
+}
+
+pub fn size_avail_maybe_min_f32(a: Size<AvailableSpace>, b: Size<f32>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_min_f32(b.width), height: a.height.maybe_min_f32(b.height) }
+}
+
+pub fn size_avail_maybe_max_f32(a: Size<AvailableSpace>, b: Size<f32>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_max_f32(b.width), height: a.height.maybe_max_f32(b.height) }
+}
+
+pub fn size_avail_maybe_clamp_f32(a: Size<AvailableSpace>, lo: Size<f32>, hi: Size<f32>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_clamp_f32(lo.width, hi.width), height: a.height.maybe_clamp_f32(lo.height, hi.height) }
+}
+
+pub fn size_avail_maybe_add_f32(a: Size<AvailableSpace>, b: Size<f32>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_add_f32(b.width), height: a.height.maybe_add_f32(b.height) }
+}
+
+pub fn size_avail_maybe_sub_f32(a: Size<AvailableSpace>, b: Size<f32>) -> Size<AvailableSpace> {
+    Size { width: a.width.maybe_sub_f32(b.width), height: a.height.maybe_sub_f32(b.height) }
+}
+
+// ---------------------------------------------------------------------------
+// MaybeResolve & ResolveOrZero
+// ---------------------------------------------------------------------------
+
+/// Resolve `LengthPercentage` against `Option<f32>`.
+pub fn LengthPercentage.maybe_resolve(lp: LengthPercentage, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    let t = lp.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        .Some(lp.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        match context {
+            .Some(dim) => .Some(dim * lp.raw.value())
+            .None => .None
+        }
+    } else {
+        assert lp.raw.is_plain_calc()
+        match context {
+            .Some(dim) => .Some(calc(lp.raw.calc_value(), dim))
+            .None => .None
+        }
+    }
+}
+
+pub fn LengthPercentage.maybe_resolve_f32(lp: LengthPercentage, context: f32, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    lp.maybe_resolve(.Some(context), calc)
+}
+
+/// Resolves an indefinite percentage basis as zero, preserving the absolute part of `calc()`.
+pub fn LengthPercentage.resolve_or_zero(lp: LengthPercentage, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> f32 {
+    lp.maybe_resolve(.Some(context.unwrap_or(0.0)), calc).unwrap_or(0.0)
+}
+
+pub fn LengthPercentage.resolve_or_zero_f32(lp: LengthPercentage, context: f32, calc: (CalcHandle, f32) -> f32) -> f32 {
+    lp.maybe_resolve(.Some(context), calc).unwrap_or(0.0)
+}
+
+/// Resolve `FitTolerance` against `Option<f32>`.
+pub fn FitTolerance.maybe_resolve(ft: FitTolerance, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    ft.inner.maybe_resolve(context, calc)
+}
+
+pub fn FitTolerance.resolve_or_zero(ft: FitTolerance, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> f32 {
+    ft.inner.resolve_or_zero(context, calc)
+}
+
+/// Resolve `LengthPercentageAuto` against `Option<f32>`.
+pub fn LengthPercentageAuto.maybe_resolve(lpa: LengthPercentageAuto, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    let t = lpa.raw.tag()
+    if t == COMPACT_AUTO_TAG {
+        .None
+    } else if t == COMPACT_LENGTH_TAG {
+        .Some(lpa.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        match context {
+            .Some(dim) => .Some(dim * lpa.raw.value())
+            .None => .None
+        }
+    } else {
+        assert lpa.raw.is_plain_calc()
+        match context {
+            .Some(dim) => .Some(calc(lpa.raw.calc_value(), dim))
+            .None => .None
+        }
+    }
+}
+
+pub fn LengthPercentageAuto.maybe_resolve_f32(lpa: LengthPercentageAuto, context: f32, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    lpa.maybe_resolve(.Some(context), calc)
+}
+
+/// Resolves an indefinite percentage basis as zero, preserving the absolute part of `calc()`.
+pub fn LengthPercentageAuto.resolve_or_zero(lpa: LengthPercentageAuto, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> f32 {
+    lpa.maybe_resolve(.Some(context.unwrap_or(0.0)), calc).unwrap_or(0.0)
+}
+
+pub fn LengthPercentageAuto.resolve_or_zero_f32(lpa: LengthPercentageAuto, context: f32, calc: (CalcHandle, f32) -> f32) -> f32 {
+    lpa.maybe_resolve(.Some(context), calc).unwrap_or(0.0)
+}
+
+/// Resolve `Dimension` against `Option<f32>`.
+pub fn Dimension.maybe_resolve(d: Dimension, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    let t = d.raw.tag()
+    if t == COMPACT_AUTO_TAG || t == COMPACT_CONTENT_TAG {
+        .None
+    } else if t == COMPACT_LENGTH_TAG {
+        .Some(d.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        match context {
+            .Some(dim) => .Some(dim * d.raw.value())
+            .None => .None
+        }
+    } else if d.raw.is_plain_calc() {
+        match context {
+            .Some(dim) => .Some(calc(d.raw.calc_value(), dim))
+            .None => .None
+        }
+    } else if d.raw.is_sizing_keyword() {
+        .None
+    } else {
+        assert false
+        .None
+    }
+}
+
+pub fn Dimension.maybe_resolve_f32(d: Dimension, context: f32, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    d.maybe_resolve(.Some(context), calc)
+}
+
+/// Resolve `Dimension` against `Option<f32>`, falling back to `0.0`.
+pub fn Dimension.resolve_or_zero(d: Dimension, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> f32 {
+    d.maybe_resolve(context, calc).unwrap_or(0.0)
+}
+
+pub fn Dimension.resolve_or_zero_f32(d: Dimension, context: f32, calc: (CalcHandle, f32) -> f32) -> f32 {
+    d.maybe_resolve(.Some(context), calc).unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate Size / Rect / Line resolve helpers
+// ---------------------------------------------------------------------------
+
+pub fn size_dim_maybe_resolve(s: Size<Dimension>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Size<Option<f32>> {
+    Size {
+        width: s.width.maybe_resolve(context.width, calc)
+        height: s.height.maybe_resolve(context.height, calc)
+    }
+}
+
+pub fn size_dim_maybe_resolve_f32(s: Size<Dimension>, context: Size<f32>, calc: (CalcHandle, f32) -> f32) -> Size<Option<f32>> {
+    Size {
+        width: s.width.maybe_resolve(.Some(context.width), calc)
+        height: s.height.maybe_resolve(.Some(context.height), calc)
+    }
+}
+
+pub fn size_dim_resolve_or_zero(s: Size<Dimension>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Size<f32> {
+    Size {
+        width: s.width.resolve_or_zero(context.width, calc)
+        height: s.height.resolve_or_zero(context.height, calc)
+    }
+}
+
+pub fn size_lpa_maybe_resolve(s: Size<LengthPercentageAuto>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Size<Option<f32>> {
+    Size {
+        width: s.width.maybe_resolve(context.width, calc)
+        height: s.height.maybe_resolve(context.height, calc)
+    }
+}
+
+pub fn size_lpa_maybe_resolve_f32(s: Size<LengthPercentageAuto>, context: Size<f32>, calc: (CalcHandle, f32) -> f32) -> Size<Option<f32>> {
+    Size {
+        width: s.width.maybe_resolve(.Some(context.width), calc)
+        height: s.height.maybe_resolve(.Some(context.height), calc)
+    }
+}
+
+pub fn size_lpa_resolve_or_zero(s: Size<LengthPercentageAuto>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Size<f32> {
+    Size {
+        width: s.width.resolve_or_zero(context.width, calc)
+        height: s.height.resolve_or_zero(context.height, calc)
+    }
+}
+
+pub fn size_lp_maybe_resolve(s: Size<LengthPercentage>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Size<Option<f32>> {
+    Size {
+        width: s.width.maybe_resolve(context.width, calc)
+        height: s.height.maybe_resolve(context.height, calc)
+    }
+}
+
+pub fn size_lp_resolve_or_zero(s: Size<LengthPercentage>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Size<f32> {
+    Size {
+        width: s.width.resolve_or_zero(context.width, calc)
+        height: s.height.resolve_or_zero(context.height, calc)
+    }
+}
+
+pub fn rect_dim_resolve_or_zero_size(r: Rect<Dimension>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Rect<f32> {
+    Rect {
+        left: r.left.resolve_or_zero(context.width, calc)
+        right: r.right.resolve_or_zero(context.width, calc)
+        top: r.top.resolve_or_zero(context.height, calc)
+        bottom: r.bottom.resolve_or_zero(context.height, calc)
+    }
+}
+
+pub fn rect_dim_resolve_or_zero_opt(r: Rect<Dimension>, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Rect<f32> {
+    Rect {
+        left: r.left.resolve_or_zero(context, calc)
+        right: r.right.resolve_or_zero(context, calc)
+        top: r.top.resolve_or_zero(context, calc)
+        bottom: r.bottom.resolve_or_zero(context, calc)
+    }
+}
+
+pub fn rect_lp_resolve_or_zero_size(r: Rect<LengthPercentage>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Rect<f32> {
+    Rect {
+        left: r.left.resolve_or_zero(context.width, calc)
+        right: r.right.resolve_or_zero(context.width, calc)
+        top: r.top.resolve_or_zero(context.height, calc)
+        bottom: r.bottom.resolve_or_zero(context.height, calc)
+    }
+}
+
+pub fn rect_lp_resolve_or_zero_opt(r: Rect<LengthPercentage>, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Rect<f32> {
+    Rect {
+        left: r.left.resolve_or_zero(context, calc)
+        right: r.right.resolve_or_zero(context, calc)
+        top: r.top.resolve_or_zero(context, calc)
+        bottom: r.bottom.resolve_or_zero(context, calc)
+    }
+}
+
+pub fn rect_lp_resolve_or_zero_f32(r: Rect<LengthPercentage>, context: f32, calc: (CalcHandle, f32) -> f32) -> Rect<f32> {
+    rect_lp_resolve_or_zero_opt(r, .Some(context), calc)
+}
+
+pub fn rect_lpa_resolve_or_zero_size(r: Rect<LengthPercentageAuto>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Rect<f32> {
+    Rect {
+        left: r.left.resolve_or_zero(context.width, calc)
+        right: r.right.resolve_or_zero(context.width, calc)
+        top: r.top.resolve_or_zero(context.height, calc)
+        bottom: r.bottom.resolve_or_zero(context.height, calc)
+    }
+}
+
+pub fn rect_lpa_resolve_or_zero_opt(r: Rect<LengthPercentageAuto>, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Rect<f32> {
+    Rect {
+        left: r.left.resolve_or_zero(context, calc)
+        right: r.right.resolve_or_zero(context, calc)
+        top: r.top.resolve_or_zero(context, calc)
+        bottom: r.bottom.resolve_or_zero(context, calc)
+    }
+}
+
+pub fn rect_lpa_resolve_or_zero_f32(r: Rect<LengthPercentageAuto>, context: f32, calc: (CalcHandle, f32) -> f32) -> Rect<f32> {
+    rect_lpa_resolve_or_zero_opt(r, .Some(context), calc)
+}
+
+pub fn rect_lpa_maybe_resolve_size(r: Rect<LengthPercentageAuto>, context: Size<Option<f32>>, calc: (CalcHandle, f32) -> f32) -> Rect<Option<f32>> {
+    Rect {
+        left: r.left.maybe_resolve(context.width, calc)
+        right: r.right.maybe_resolve(context.width, calc)
+        top: r.top.maybe_resolve(context.height, calc)
+        bottom: r.bottom.maybe_resolve(context.height, calc)
+    }
+}
+
+pub fn rect_lpa_maybe_resolve_opt(r: Rect<LengthPercentageAuto>, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Rect<Option<f32>> {
+    Rect {
+        left: r.left.maybe_resolve(context, calc)
+        right: r.right.maybe_resolve(context, calc)
+        top: r.top.maybe_resolve(context, calc)
+        bottom: r.bottom.maybe_resolve(context, calc)
+    }
+}
+
+pub fn line_lpa_maybe_resolve(l: Line<LengthPercentageAuto>, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Line<Option<f32>> {
+    Line {
+        start: l.start.maybe_resolve(context, calc)
+        end: l.end.maybe_resolve(context, calc)
+    }
+}
+
+pub fn line_lpa_resolve_or_zero(l: Line<LengthPercentageAuto>, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Line<f32> {
+    Line {
+        start: l.start.resolve_or_zero(context, calc)
+        end: l.end.resolve_or_zero(context, calc)
+    }
+}
+
+pub fn line_lp_resolve_or_zero(l: Line<LengthPercentage>, context: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Line<f32> {
+    Line {
+        start: l.start.resolve_or_zero(context, calc)
+        end: l.end.resolve_or_zero(context, calc)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FrontBackVecBuilder (safe Blood port of src/util/front_back_vec_builder.rs)
+// ---------------------------------------------------------------------------
+
+/// Builds a `Vec<T>` of fixed expected length by pushing items to either the front
+/// (preserving order) or the back (reversed order at the end of the `Vec`).
+pub struct FrontBackVecBuilder<T> {
+    priv front: Vec<T>
+    priv back: Vec<T>
+    priv capacity: u64
+}
+
+/// Create a new `FrontBackVecBuilder` expecting `capacity` total items.
+pub fn FrontBackVecBuilder.with_capacity<T>(capacity: u64) -> FrontBackVecBuilder<T> {
+    FrontBackVecBuilder {
+        front: Vec.with_capacity(capacity)
+        back: []
+        capacity
+    }
+}
+
+/// Push an item to the front partition (preserves push order).
+pub fn FrontBackVecBuilder.push_front<T>(mut b: FrontBackVecBuilder<T>, move value: T) {
+    assert b.front.len() < b.capacity
+    b.front.push(move value)
+}
+
+/// Push an item to the back partition (appears in reverse push order at the end).
+pub fn FrontBackVecBuilder.push_back<T>(mut b: FrontBackVecBuilder<T>, move value: T) {
+    assert b.back.len() < b.capacity
+    b.back.push(move value)
+}
+
+/// Finalize the builder into `(vec, front_len)`. Asserts `front_len + back_len == capacity`.
+pub fn FrontBackVecBuilder.into_vec<T>(move b: FrontBackVecBuilder<T>) -> (Vec<T>, u64) {
+    let front_len = b.front.len()
+    let back_len = b.back.len()
+    assert front_len + back_len == b.capacity
+    let out = move b.front
+    let back = move b.back
+    while (try back.pop()).ok() is .Some(item) {
+        out.push(move item)
+    }
+    (out, front_len)
+}

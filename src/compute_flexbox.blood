@@ -1,0 +1,2630 @@
+namespace taffy
+
+// ===========================================================================
+// Full CSS Flexbox + Flexbox Level 2 Balance Layout Algorithm
+// Exact port of Taffy v0.17.0 src/compute/flexbox.rs
+// ===========================================================================
+
+/// Intermediate results of a flexbox calculation for a single flex item.
+priv struct FlexItem {
+    node: NodeId
+    order: u32
+
+    size: Size<Option<f32>>
+    size_style: Size<Dimension>
+    min_size: Size<Option<f32>>
+    max_size: Size<Option<f32>>
+    aspect_ratio: Option<f32>
+    align_self: AlignItems
+
+    overflow: Point<Overflow>
+    contain: Contain
+    scrollbar_width: f32
+    flex_shrink: f32
+    flex_grow: f32
+    flex_basis_is_definite: bool
+
+    resolved_minimum_main_size: f32
+
+    relative_inset: Size<f32>
+    margin: Rect<f32>
+    margin_is_auto: Rect<bool>
+    padding: Rect<f32>
+    border: Rect<f32>
+
+    flex_basis: f32
+    inner_flex_basis: f32
+    violation: f32
+    frozen: bool
+
+    content_flex_fraction: f32
+
+    hypothetical_inner_size: Size<f32>
+    hypothetical_outer_size: Size<f32>
+    target_size: Size<f32>
+    outer_target_size: Size<f32>
+
+    baseline: f32
+
+    offset_main: f32
+    offset_cross: f32
+
+    oof_candidates: OofCandidates
+}
+
+priv fn flex_item_box_sizing_adj(item: FlexItem, box_sizing: BoxSizing) -> Size<f32> {
+    if box_sizing is .ContentBox {
+        item.padding.add(item.border).sum_axes()
+    } else {
+        SIZE_ZERO
+    }
+}
+
+priv fn flex_item_is_scroll_container(item: FlexItem) -> bool {
+    item.overflow.x.is_scroll_container() || item.overflow.y.is_scroll_container()
+}
+
+priv fn flex_item_is_stretched(item: FlexItem, dir: FlexDirection) -> bool {
+    let cross_size = item.size_style.cross(dir)
+    !item.margin_is_auto.cross_start(dir)
+        && !item.margin_is_auto.cross_end(dir)
+        && (cross_size.is_stretch() || (item.align_self == ALIGN_ITEMS_STRETCH && cross_size.is_auto()))
+}
+
+priv fn flex_item_participates_in_baseline(item: FlexItem, dir: FlexDirection) -> bool {
+    item.align_self == ALIGN_ITEMS_BASELINE
+        && !item.margin_is_auto.cross_start(dir)
+        && !item.margin_is_auto.cross_end(dir)
+}
+
+/// A contiguous range `[start, end)` of `FlexItem` indices representing one flex line.
+@derive(Copy, Eq)
+priv struct FlexLine {
+    start: u64
+    end: u64
+    cross_size: f32
+    offset_cross: f32
+}
+
+priv fn flex_line_len(line: FlexLine) -> u64 {
+    line.end - line.start
+}
+
+/// Values cached during one flexbox container layout computation.
+@derive(Eq)
+priv struct FlexAlgoConstants {
+    dir: FlexDirection
+    layout_direction: Direction
+    is_row: bool
+    is_column: bool
+    is_wrap: bool
+    is_wrap_reverse: bool
+    is_balance: bool
+    line_count: Option<u16>
+
+    min_size: Size<Option<f32>>
+    max_size: Size<Option<f32>>
+    border: Rect<f32>
+    content_box_inset: Rect<f32>
+    padding_box_inset: Rect<f32>
+    padding: Rect<f32>
+    scrollbar_gutter: Point<f32>
+    is_scroll_container: bool
+    gap: Size<f32>
+    align_items: AlignItems
+    align_content: AlignContent
+    justify_content: AlignContent
+
+    node_outer_size: Size<Option<f32>>
+    node_inner_size: Size<Option<f32>>
+    known_main_size_is_definite: bool
+    known_cross_size_is_definite: bool
+    has_definite_main_size: bool
+    has_definite_cross_size: bool
+
+    container_size: Size<f32>
+    inner_container_size: Size<f32>
+}
+
+priv fn flex_divided_cross_space(c: FlexAlgoConstants, cross_available_space: f32) -> f32 {
+    if c.line_count is .Some(lc) && lc > 1 {
+        let lcf = lc.to_f32()
+        (cross_available_space - (lcf - 1.0) * c.gap.cross(c.dir)) / lcf
+    } else {
+        cross_available_space
+    }
+}
+
+priv fn flex_scroll_origin_reversed(c: FlexAlgoConstants) -> Point<bool> {
+    let main = c.dir.is_reverse()
+    let cross = c.is_wrap_reverse
+    let x = if c.is_column { cross } else { main }
+    let y = if c.is_column { main } else { cross }
+    Point { x: x != c.layout_direction.is_rtl(), y }
+}
+
+priv fn flex_main_axis_is_requested(dir: FlexDirection, axis: RequestedAxis) -> bool {
+    match axis {
+        .Horizontal => dir.is_row()
+        .Vertical => dir.is_column()
+        .Both => false
+    }
+}
+
+/// Exact IEEE-754 `f32::is_normal()` (non-zero, non-subnormal, finite).
+priv fn flex_f32_is_normal(x: f32) -> bool {
+    let exp = (x.to_bits() >> 23) & 0xFF
+    exp != 0 && exp != 0xFF
+}
+
+priv fn flex_sum_axis_gaps(gap: f32, num_items: u64) -> f32 {
+    if num_items <= 1 {
+        0.0
+    } else {
+        gap * (num_items - 1).to_f32()
+    }
+}
+
+priv fn flex_main<T: std.Copy>(s: Size<T>, dir: FlexDirection) -> T {
+    if dir.is_row() { s.width } else { s.height }
+}
+
+priv fn flex_pt_main<T: std.Copy>(p: Point<T>, dir: FlexDirection) -> T {
+    if dir.is_row() { p.x } else { p.y }
+}
+
+priv fn flex_resolve_normal_alignment(alignment: AlignItems) -> AlignItems {
+    if alignment.keyword is .Normal {
+        ALIGN_ITEMS_STRETCH
+    } else {
+        alignment
+    }
+}
+
+// ===========================================================================
+// Public entry point (exact signature required by src/tree.blood)
+// ===========================================================================
+
+/// Compute CSS Flexbox layout for `node_id` and its direct children.
+pub fn compute_flexbox_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node_id: NodeId,
+    inputs: LayoutInput,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> LayoutOutput {
+    let known_dimensions = inputs.known_dimensions
+    let parent_size = inputs.parent_size
+    let run_mode = inputs.run_mode
+
+    let style: view Style = tree.get_style(node_id)
+    let contain = style.contain
+    let aspect_ratio = style.aspect_ratio
+    let box_sizing = style.box_sizing
+    let style_dir = style.flex_direction
+    let style_overflow = style.overflow
+    let style_scrollbar_width = style.scrollbar_width
+    let style_layout_dir = style.direction
+    let style_padding = style.padding
+    let style_border = style.border
+    let style_min_size = style.min_size
+    let style_max_size = style.max_size
+    let style_size = style.size
+
+    let padding = rect_lp_resolve_or_zero_opt(style_padding, parent_size.width, { h, b => tree.calc(h, b) })
+    let border = rect_lp_resolve_or_zero_opt(style_border, parent_size.width, { h, b => tree.calc(h, b) })
+    let padding_border_sum = padding.sum_axes().add(border.sum_axes())
+    let box_sizing_adjustment = if box_sizing is .ContentBox { padding_border_sum } else { SIZE_ZERO }
+
+    let min_size = size_opt_maybe_add_f32(
+        size_lpa_maybe_resolve(style_min_size, parent_size, { h, b => tree.calc(h, b) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+    let max_size = size_opt_maybe_add_f32(
+        size_lpa_maybe_resolve(style_max_size, parent_size, { h, b => tree.calc(h, b) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+    let clamped_style_size: Size<Option<f32>> = if inputs.sizing_mode is .InherentSize {
+        size_opt_maybe_clamp(
+            size_opt_maybe_add_f32(
+                size_dim_maybe_resolve(style_size, parent_size, { h, b => tree.calc(h, b) })
+                    .maybe_apply_aspect_ratio(aspect_ratio),
+                box_sizing_adjustment,
+            ),
+            min_size,
+            max_size,
+        )
+    } else {
+        SIZE_NONE
+    }
+
+    let min_max_definite_size: Size<Option<f32>> = min_size.zip_map(max_size, { lo, hi =>
+        match (lo, hi) {
+            (.Some(mn), .Some(mx)) if mx <= mn => Option.Some(mn)
+            _ => Option.None
+        }
+    })
+
+    let styled_based_known_dimensions = known_dimensions.or(
+        size_opt_maybe_max_f32(min_max_definite_size.or(clamped_style_size), padding_border_sum),
+    )
+
+    // Skip layout when both dimensions are known, or when only the known width was requested.
+    if (run_mode is .ComputeSize)
+        && styled_based_known_dimensions.width.is_some()
+        && (styled_based_known_dimensions.height.is_some() || (inputs.axis is .Horizontal))
+    {
+        let cross_size: Option<f32> = match styled_based_known_dimensions.cross(style_dir) {
+            .Some(sz) => {
+                let inset = padding.add(border)
+                let gutter: f32 = 0.0
+                if flex_pt_main(style_overflow, style_dir) is .Scroll {
+                    gutter = style_scrollbar_width
+                    if style_dir.is_row() {
+                        inset.bottom += gutter
+                    } else if style_layout_dir.is_rtl() {
+                        inset.left += gutter
+                    } else {
+                        inset.right += gutter
+                    }
+                }
+                let floor_val = inset.cross_axis_sum(style_dir) - gutter
+                .Some(f32_max(f32_maybe_clamp(sz, min_size.cross(style_dir), max_size.cross(style_dir)), floor_val))
+            }
+            .None => .None
+        }
+        let sz = styled_based_known_dimensions.with_cross(style_dir, cross_size).unwrap_or(SIZE_ZERO)
+        return LayoutOutput.from_outer_size(sz)
+    }
+
+    let known_dimensions_are_definite = inputs.known_dimensions_are_definite.zip_map(
+        known_dimensions,
+        { is_def, kd => is_def || kd.is_none() },
+    )
+
+    let prelim_inputs = LayoutInput {
+        run_mode: inputs.run_mode
+        sizing_mode: inputs.sizing_mode
+        axis: inputs.axis
+        known_dimensions: styled_based_known_dimensions
+        known_dimensions_are_definite
+        parent_size: inputs.parent_size
+        available_space: inputs.available_space
+        vertical_margins_are_collapsible: inputs.vertical_margins_are_collapsible
+    }
+
+    let output = flex_compute_preliminary(mut tree, node_id, prelim_inputs, measure)
+    if contain.suppresses_baseline() {
+        output.baselines = BASELINES_NONE
+    }
+    output
+}
+
+// ===========================================================================
+// Preliminary & Main Algorithm
+// ===========================================================================
+
+priv fn flex_compute_preliminary<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node: NodeId,
+    inputs: LayoutInput,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> LayoutOutput {
+    let known_dimensions = inputs.known_dimensions
+    let parent_size = inputs.parent_size
+    let outer_available_space = inputs.available_space
+    let run_mode = inputs.run_mode
+
+    let constants = flex_compute_constants(tree, node, known_dimensions, inputs.known_dimensions_are_definite, parent_size)
+
+    if tree.child_count(node) == 0 {
+        return flex_compute_empty_container_layout(mut tree, inputs, mut constants, measure)
+    }
+
+    // 9.1. Generate anonymous flex items
+    let flex_items = flex_generate_anonymous_items(tree, node, constants)
+
+    // 9.2. Determine available main and cross space
+    let available_space = flex_determine_available_space(known_dimensions, outer_available_space, constants)
+
+    // 3. Determine flex base size and hypothetical main size of each item
+    flex_determine_base_size(mut tree, constants, available_space, mut flex_items, measure)
+
+    // 9.3. Collect flex items into flex lines
+    let flex_lines = if constants.is_balance {
+        flex_collect_balanced_lines(constants, available_space, flex_items)
+    } else {
+        flex_collect_lines(constants, available_space, flex_items)
+    }
+
+    // If container main size is undefined, determine it and re-resolve percentage gaps
+    if flex_main(constants.node_outer_size, constants.dir).is_none() {
+        flex_determine_container_main_size(mut tree, available_space, mut flex_items, flex_lines, mut constants, measure)
+        constants.node_inner_size.set_main(constants.dir, .Some(flex_main(constants.inner_container_size, constants.dir)))
+        constants.node_outer_size.set_main(constants.dir, .Some(flex_main(constants.container_size, constants.dir)))
+
+        let style: view Style = tree.get_style(node)
+        let style_gap_main = flex_main(style.gap, constants.dir)
+        let inner_main = flex_main(constants.inner_container_size, constants.dir)
+        let new_gap = style_gap_main.maybe_resolve_f32(inner_main, { h, b => tree.calc(h, b) }).unwrap_or(0.0)
+        constants.gap.set_main(constants.dir, new_gap)
+    }
+
+    // Short-circuit if only main size was requested
+    if (run_mode is .ComputeSize) && flex_main_axis_is_requested(constants.dir, inputs.axis) {
+        let size = SIZE_ZERO.with_main(constants.dir, flex_main(constants.container_size, constants.dir))
+        return LayoutOutput.from_outer_size(size)
+    }
+
+    // 6. Resolve flexible lengths
+    for li in 0..flex_lines.len() {
+        flex_resolve_flexible_lengths(flex_lines[li], mut flex_items, constants)
+    }
+
+    // 9.4. Step 7: Determine hypothetical cross size of each item
+    for li in 0..flex_lines.len() {
+        flex_determine_hypothetical_cross_size(mut tree, flex_lines[li], mut flex_items, constants, known_dimensions, available_space, measure)
+    }
+
+    // Calculate child baselines (if needed)
+    flex_calculate_children_baselines(mut tree, known_dimensions, available_space, flex_lines, mut flex_items, constants, measure)
+
+    // 8. Calculate cross size of each flex line
+    flex_calculate_cross_size(mut flex_lines, flex_items, known_dimensions, constants)
+
+    // 9. Handle align-content: stretch
+    flex_handle_align_content_stretch(mut flex_lines, known_dimensions, constants)
+
+    // 11. Determine used cross size of each item
+    flex_determine_used_cross_size(tree, flex_lines, mut flex_items, constants)
+
+    // 9.5. Step 12: Distribute remaining free space along main axis
+    flex_distribute_remaining_free_space(flex_lines, mut flex_items, constants)
+
+    // 9.6. Steps 13-14: Resolve cross-axis auto margins & align items along cross axis
+    flex_resolve_cross_axis_auto_margins(flex_lines, mut flex_items, constants)
+
+    // 15. Determine container's used cross size
+    let total_line_cross_size = flex_determine_container_cross_size(flex_lines, known_dimensions, mut constants)
+
+    if run_mode is .ComputeSize {
+        return LayoutOutput.from_outer_size(constants.container_size)
+    }
+
+    // 16. Align flex lines per align-content
+    flex_align_lines_per_align_content(mut flex_lines, constants, total_line_cross_size)
+
+    // Final layout pass
+    let inflow_overflow_rect = flex_final_layout_pass(mut tree, flex_lines, mut flex_items, constants, measure)
+
+    // Collect OOF candidates in document order
+    let candidates = OofCandidates.new()
+    flex_collect_oof_candidates(tree, node, constants, mut flex_items, mut candidates)
+
+    let absolute_position_area = constants.container_size.sub(constants.padding_box_inset.sum_axes())
+    let absolute_position_offset = Point { x: constants.padding_box_inset.left, y: constants.padding_box_inset.top }
+
+    // Hidden children layout
+    let child_count = tree.child_count(node)
+    for order in 0..child_count {
+        let child = tree.get_child_id(node, order)
+        let is_hidden = tree.get_style(child).box_generation_mode() is .None
+        if is_hidden {
+            tree.set_unrounded_layout(child, Layout.with_order(order.to_u32()))
+            let _ = tree.perform_child_layout(
+                child,
+                SIZE_NONE,
+                SIZE_NONE,
+                Size.max_content_avail(),
+                .ContentSize,
+                LINE_FALSE,
+                measure,
+            )
+        }
+    }
+
+    // 8.5. Flex Container Baselines
+    let first_vertical_baseline: Option<f32> = if flex_lines.is_empty() {
+        .None
+    } else {
+        let fl = if constants.is_wrap_reverse { flex_lines[flex_lines.len() - 1] } else { flex_lines[0] }
+        if fl.start >= fl.end {
+            .None
+        } else if constants.is_column {
+            let item_idx = if constants.dir.is_reverse() { fl.end - 1 } else { fl.start }
+            .Some(flex_items[item_idx].baseline)
+        } else {
+            let found: Option<f32> = .None
+            for idx in fl.start..fl.end {
+                if flex_item_participates_in_baseline(flex_items[idx], constants.dir) {
+                    found = .Some(flex_items[idx].baseline)
+                    break
+                }
+            }
+            if found.is_some() { found } else { .Some(flex_items[fl.start].baseline) }
+        }
+    }
+
+    let client_size = constants.container_size
+        .sub(constants.border.sum_axes())
+        .sub(Size { width: constants.scrollbar_gutter.x, height: constants.scrollbar_gutter.y })
+
+    let output = LayoutOutput.from_sizes_and_baselines(
+        constants.container_size,
+        finalize_scrollable_overflow(
+            inflow_overflow_rect,
+            client_size,
+            flex_scroll_origin_reversed(constants),
+            constants.is_scroll_container,
+        ),
+        Baselines.from_first(first_vertical_baseline),
+    )
+    output.oof_candidates = move candidates
+    output.oof_positioning_area = .Some(OofPositioningArea {
+        size: absolute_position_area
+        offset: absolute_position_offset
+    })
+    output
+}
+
+priv fn flex_compute_empty_container_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    inputs: LayoutInput,
+    mut constants: FlexAlgoConstants,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> LayoutOutput {
+    let known_dimensions = inputs.known_dimensions
+    let dir = constants.dir
+    let available_space = flex_determine_available_space(known_dimensions, inputs.available_space, constants)
+
+    let empty_items: Vec<FlexItem> = []
+    let empty_lines: Vec<FlexLine> = []
+    if flex_main(constants.node_outer_size, dir).is_none() {
+        flex_determine_container_main_size(mut tree, available_space, mut empty_items, empty_lines, mut constants, measure)
+    }
+
+    if (inputs.run_mode is .ComputeSize) && flex_main_axis_is_requested(dir, inputs.axis) {
+        let size = SIZE_ZERO.with_main(dir, flex_main(constants.container_size, dir))
+        return LayoutOutput.from_outer_size(size)
+    }
+
+    let _ = flex_determine_container_cross_size(empty_lines, known_dimensions, mut constants)
+
+    let output = LayoutOutput.from_outer_size(constants.container_size)
+    let client_w = f32_max(
+        constants.container_size.width - constants.border.horizontal_axis_sum() - constants.scrollbar_gutter.x,
+        0.0,
+    )
+    let init_rect = Rect {
+        left: 0.0
+        right: if constants.layout_direction.is_rtl() { client_w } else { 0.0 }
+        top: 0.0
+        bottom: 0.0
+    }
+    let client_size = constants.container_size
+        .sub(constants.border.sum_axes())
+        .sub(Size { width: constants.scrollbar_gutter.x, height: constants.scrollbar_gutter.y })
+    output.scrollable_overflow_rect = finalize_scrollable_overflow(
+        init_rect,
+        client_size,
+        flex_scroll_origin_reversed(constants),
+        constants.is_scroll_container,
+    )
+    output.oof_positioning_area = .Some(OofPositioningArea { size: SIZE_ZERO, offset: POINT_ZERO })
+    output
+}
+
+// ===========================================================================
+// Constants computation
+// ===========================================================================
+
+priv fn flex_compute_constants<Ctx: std.Storable>(
+    tree: TaffyTree<Ctx>,
+    node: NodeId,
+    known_dimensions: Size<Option<f32>>,
+    known_dimensions_are_definite: Size<bool>,
+    parent_size: Size<Option<f32>>,
+) -> FlexAlgoConstants {
+    let style: view Style = tree.get_style(node)
+    let dir = style.flex_direction
+    let is_row = dir.is_row()
+    let is_column = dir.is_column()
+    let flex_wrap = style.flex_wrap
+    let is_wrap = flex_wrap.is_multi_line()
+    let is_wrap_reverse = flex_wrap.is_reverse()
+    let is_balance = flex_wrap.is_balance()
+    let lc_raw = if style.flex_line_count < 1 { 1u16 } else { style.flex_line_count }
+    let line_count: Option<u16> = if is_wrap { .Some(lc_raw) } else { .None }
+
+    let aspect_ratio = style.aspect_ratio
+    let padding = rect_lp_resolve_or_zero_opt(style.padding, parent_size.width, { h, b => tree.calc(h, b) })
+    let border = rect_lp_resolve_or_zero_opt(style.border, parent_size.width, { h, b => tree.calc(h, b) })
+    let padding_border_sum = padding.sum_axes().add(border.sum_axes())
+    let box_sizing_adjustment = if style.box_sizing is .ContentBox { padding_border_sum } else { SIZE_ZERO }
+
+    let align_items = flex_resolve_normal_alignment(style.align_items)
+    let align_content = if style.align_content.keyword is .Normal { ALIGN_CONTENT_STRETCH } else { style.align_content }
+    let justify_content = if style.justify_content.keyword is .Normal { ALIGN_CONTENT_FLEX_START } else { style.justify_content }
+    let layout_direction = style.direction
+
+    let sw = style.scrollbar_width
+    let scrollbar_gutter = style.overflow.transpose().map { ov =>
+        if ov is .Scroll { sw } else { 0.0 }
+    }
+    let is_scroll_container = style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container()
+
+    let content_box_inset = padding.add(border)
+    content_box_inset.bottom += scrollbar_gutter.y
+    if layout_direction.is_rtl() {
+        content_box_inset.left += scrollbar_gutter.x
+    } else {
+        content_box_inset.right += scrollbar_gutter.x
+    }
+
+    let padding_box_inset = border.add(Rect {
+        left: if layout_direction.is_rtl() { scrollbar_gutter.x } else { 0.0 }
+        right: if layout_direction.is_rtl() { 0.0 } else { scrollbar_gutter.x }
+        top: 0.0
+        bottom: scrollbar_gutter.y
+    })
+    let eff_padding = Rect {
+        left: content_box_inset.left - border.left - (if layout_direction.is_rtl() { scrollbar_gutter.x } else { 0.0 })
+        right: content_box_inset.right - border.right - (if layout_direction.is_rtl() { 0.0 } else { scrollbar_gutter.x })
+        top: content_box_inset.top - border.top
+        bottom: content_box_inset.bottom - border.bottom - scrollbar_gutter.y
+    }
+
+    let node_outer_size = known_dimensions
+    let node_inner_size = size_opt_maybe_sub_f32(node_outer_size, content_box_inset.sum_axes())
+    let known_main_size_is_definite = flex_main(known_dimensions_are_definite, dir)
+    let has_definite_main_size = known_main_size_is_definite && flex_main(known_dimensions, dir).is_some()
+    let known_cross_size_is_definite = known_dimensions_are_definite.cross(dir)
+    let has_definite_cross_size = known_cross_size_is_definite && known_dimensions.cross(dir).is_some()
+
+    let gap_ctx = node_inner_size.or(Size.new_opt(0.0, 0.0))
+    let gap = size_lp_resolve_or_zero(style.gap, gap_ctx, { h, b => tree.calc(h, b) })
+
+    let container_size = SIZE_ZERO.with_main(dir, flex_main(node_outer_size, dir).unwrap_or(0.0))
+    let inner_container_size = SIZE_ZERO.with_main(dir, flex_main(node_inner_size, dir).unwrap_or(0.0))
+
+    let min_size = size_opt_maybe_add_f32(
+        size_lpa_maybe_resolve(style.min_size, parent_size, { h, b => tree.calc(h, b) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+    let max_size = size_opt_maybe_add_f32(
+        size_lpa_maybe_resolve(style.max_size, parent_size, { h, b => tree.calc(h, b) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+
+    FlexAlgoConstants {
+        dir
+        layout_direction
+        is_row
+        is_column
+        is_wrap
+        is_wrap_reverse
+        is_balance
+        line_count
+        min_size
+        max_size
+        border
+        content_box_inset
+        padding_box_inset
+        padding: eff_padding
+        scrollbar_gutter
+        is_scroll_container
+        gap
+        align_items
+        align_content
+        justify_content
+        node_outer_size
+        node_inner_size
+        known_main_size_is_definite
+        known_cross_size_is_definite
+        has_definite_main_size
+        has_definite_cross_size
+        container_size
+        inner_container_size
+    }
+}
+
+priv fn flex_resolve_relative_inset(inset: Rect<Option<f32>>, constants: FlexAlgoConstants) -> Size<f32> {
+    let dir = constants.dir
+    let is_rtl_row = dir.is_row() && constants.layout_direction.is_rtl()
+    let is_rtl_col = dir.is_column() && constants.layout_direction.is_rtl()
+
+    let neg_main_start: Option<f32> = match inset.main_start(dir) {
+        .Some(p) => .Some(-p)
+        .None => .None
+    }
+    let neg_main_end: Option<f32> = match inset.main_end(dir) {
+        .Some(p) => .Some(-p)
+        .None => .None
+    }
+    let neg_cross_end: Option<f32> = match inset.cross_end(dir) {
+        .Some(p) => .Some(-p)
+        .None => .None
+    }
+
+    let main_off: f32 = if is_rtl_row {
+        opt_or(inset.main_end(dir), neg_main_start).unwrap_or(0.0)
+    } else {
+        opt_or(inset.main_start(dir), neg_main_end).unwrap_or(0.0)
+    }
+    let cross_off: f32 = if is_rtl_col {
+        opt_or(neg_cross_end, inset.cross_start(dir)).unwrap_or(0.0)
+    } else {
+        opt_or(inset.cross_start(dir), neg_cross_end).unwrap_or(0.0)
+    }
+    let out = SIZE_ZERO
+    out.set_main(dir, main_off)
+    out.set_cross(dir, cross_off)
+    out
+}
+
+// ===========================================================================
+// Step 1: Generate anonymous flex items
+// ===========================================================================
+
+priv fn flex_generate_anonymous_items<Ctx: std.Storable>(
+    tree: TaffyTree<Ctx>,
+    node: NodeId,
+    constants: FlexAlgoConstants,
+) -> Vec<FlexItem> {
+    let percent_resolution_size = constants.node_inner_size
+    if !constants.known_main_size_is_definite {
+        percent_resolution_size.set_main(constants.dir, .None)
+    }
+    if !constants.known_cross_size_is_definite {
+        percent_resolution_size.set_cross(constants.dir, .None)
+    }
+
+    let child_count = tree.child_count(node)
+    let flex_items: Vec<FlexItem> = []
+    let reserved = false
+
+    for index in 0..child_count {
+        let child = tree.get_child_id(node, index)
+        let cs: view Style = tree.get_style(child)
+        if cs.position.is_out_of_flow() || (cs.box_generation_mode() is .None) {
+            continue
+        }
+        if !reserved {
+            flex_items = Vec.with_capacity(child_count)
+            reserved = true
+        }
+        let aspect_ratio = cs.aspect_ratio
+        let padding = rect_lp_resolve_or_zero_opt(cs.padding, constants.node_inner_size.width, { h, b => tree.calc(h, b) })
+        let border = rect_lp_resolve_or_zero_opt(cs.border, constants.node_inner_size.width, { h, b => tree.calc(h, b) })
+        let bsa = if cs.box_sizing is .ContentBox { padding.add(border).sum_axes() } else { SIZE_ZERO }
+
+        let size = size_opt_maybe_add_f32(
+            size_dim_maybe_resolve(cs.size, percent_resolution_size, { h, b => tree.calc(h, b) })
+                .maybe_apply_aspect_ratio(aspect_ratio),
+            bsa,
+        )
+        let min_size = size_opt_maybe_add_f32(
+            size_lpa_maybe_resolve(cs.min_size, percent_resolution_size, { h, b => tree.calc(h, b) }),
+            bsa,
+        )
+        let max_size = size_opt_maybe_add_f32(
+            size_lpa_maybe_resolve(cs.max_size, percent_resolution_size, { h, b => tree.calc(h, b) }),
+            bsa,
+        )
+        let relative_inset: Size<f32> = if cs.position is .Relative {
+            let inset = cs.inset.zip_size(constants.node_inner_size, { p, s =>
+                p.maybe_resolve(s, { h, b => tree.calc(h, b) })
+            })
+            flex_resolve_relative_inset(inset, constants)
+        } else {
+            SIZE_ZERO
+        }
+        let margin = rect_lpa_resolve_or_zero_opt(cs.margin, constants.node_inner_size.width, { h, b => tree.calc(h, b) })
+        let margin_is_auto = cs.margin.map { m => m.is_auto() }
+        let align_self = flex_resolve_normal_alignment(cs.align_self.unwrap_or(constants.align_items))
+            .resolve_self_relative(cs.direction, constants.layout_direction, constants.is_column)
+
+        flex_items.push(FlexItem {
+            node: child
+            order: index.to_u32()
+            size
+            size_style: cs.size
+            min_size
+            max_size
+            aspect_ratio
+            align_self
+            overflow: cs.overflow
+            contain: cs.contain
+            scrollbar_width: cs.scrollbar_width
+            flex_shrink: cs.flex_shrink
+            flex_grow: cs.flex_grow
+            flex_basis_is_definite: false
+            resolved_minimum_main_size: 0.0
+            relative_inset
+            margin
+            margin_is_auto
+            padding
+            border
+            flex_basis: 0.0
+            inner_flex_basis: 0.0
+            violation: 0.0
+            frozen: false
+            content_flex_fraction: 0.0
+            hypothetical_inner_size: SIZE_ZERO
+            hypothetical_outer_size: SIZE_ZERO
+            target_size: SIZE_ZERO
+            outer_target_size: SIZE_ZERO
+            baseline: 0.0
+            offset_main: 0.0
+            offset_cross: 0.0
+            oof_candidates: OofCandidates.new()
+        })
+    }
+
+    flex_items
+}
+
+// ===========================================================================
+// Step 2: Determine available space
+// ===========================================================================
+
+priv fn flex_determine_available_space(
+    known_dimensions: Size<Option<f32>>,
+    outer_available_space: Size<AvailableSpace>,
+    constants: FlexAlgoConstants,
+) -> Size<AvailableSpace> {
+    let width: AvailableSpace = match known_dimensions.width {
+        .Some(w) => .Definite(f32_max(w - constants.content_box_inset.horizontal_axis_sum(), 0.0))
+        .None => outer_available_space.width.maybe_sub_f32(constants.content_box_inset.horizontal_axis_sum()).maybe_max_f32(0.0)
+    }
+    let height: AvailableSpace = match known_dimensions.height {
+        .Some(h) => .Definite(f32_max(h - constants.content_box_inset.vertical_axis_sum(), 0.0))
+        .None => outer_available_space.height.maybe_sub_f32(constants.content_box_inset.vertical_axis_sum()).maybe_max_f32(0.0)
+    }
+    Size { width, height }
+}
+
+// ===========================================================================
+// Step 3: Determine flex base size & hypothetical main size
+// ===========================================================================
+
+priv fn flex_determine_base_size<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    constants: FlexAlgoConstants,
+    available_space: Size<AvailableSpace>,
+    mut flex_items: Vec<FlexItem>,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) {
+    let dir = constants.dir
+
+    for idx in 0..flex_items.len() {
+        let child_node = flex_items[idx].node
+        let cs: view Style = tree.get_style(child_node)
+        let child_box_sizing = cs.box_sizing
+        let flex_basis_style = cs.flex_basis
+
+        let cross_axis_parent_size = constants.node_inner_size.cross(dir)
+        let child_parent_size = Size.from_cross(dir, cross_axis_parent_size)
+
+        let transferred_min_size = flex_items[idx].min_size.maybe_apply_aspect_ratio(flex_items[idx].aspect_ratio)
+        let transferred_max_size = flex_items[idx].max_size.maybe_apply_aspect_ratio(flex_items[idx].aspect_ratio)
+        let child_min_cross = transferred_min_size.cross(dir)
+        let child_max_cross = transferred_max_size.cross(dir)
+
+        let cross_axis_available_space: AvailableSpace = match available_space.cross(dir) {
+            .Definite(val) => {
+                let raw = flex_divided_cross_space(constants, cross_axis_parent_size.unwrap_or(val))
+                    - flex_items[idx].margin.cross_axis_sum(dir)
+                .Definite(f32_maybe_clamp(f32_max(raw, 0.0), child_min_cross, child_max_cross))
+            }
+            .MinContent => match child_min_cross {
+                .Some(mn) => .Definite(mn)
+                .None => .MinContent
+            }
+            .MaxContent => match child_max_cross {
+                .Some(mx) => .Definite(mx)
+                .None => .MaxContent
+            }
+        }
+
+        let child_cross_size_is_definite = flex_items[idx].size.cross(dir).is_some()
+        let ckd = flex_items[idx].size.with_main(dir, .None)
+        ckd.set_cross(
+            dir,
+            maybe_clamp(ckd.cross(dir), child_min_cross, child_max_cross),
+        )
+        if flex_items[idx].align_self == ALIGN_ITEMS_STRETCH
+            && !flex_items[idx].margin_is_auto.cross_start(dir)
+            && !flex_items[idx].margin_is_auto.cross_end(dir)
+            && ckd.cross(dir).is_none()
+        {
+            ckd.set_cross(dir, cross_axis_available_space.into_option())
+            child_cross_size_is_definite = !constants.is_wrap && constants.has_definite_cross_size && cross_axis_parent_size.is_some()
+        }
+
+        let bsa_main = flex_main(flex_item_box_sizing_adj(flex_items[idx], child_box_sizing), dir)
+        let percent_resolution_main_size: Option<f32> = if constants.known_main_size_is_definite {
+            flex_main(constants.node_inner_size, dir)
+        } else {
+            .None
+        }
+        let flex_basis_opt = opt_maybe_add_f32(
+            flex_basis_style.maybe_resolve(percent_resolution_main_size, { h, b => tree.calc(h, b) }),
+            bsa_main,
+        )
+
+        let main_size = flex_main(flex_items[idx].size, dir)
+        let main_stretch_size = opt_maybe_max_f32(
+            opt_maybe_sub_f32(percent_resolution_main_size, flex_items[idx].margin.main_axis_sum(dir)),
+            0.0,
+        )
+
+        let resolved_basis: Option<f32> = .None
+        let keyword_main_available_space: Option<AvailableSpace> = .None
+
+        if flex_basis_style.is_content() {
+            // Measure content directly
+        } else if flex_basis_style.is_sizing_keyword() {
+            match resolve_sizing_keyword(
+                flex_basis_style,
+                main_stretch_size,
+                percent_resolution_main_size,
+                { h, b => tree.calc(h, b) },
+            ) {
+                .Some(.Exact(sz)) => {
+                    flex_items[idx].flex_basis_is_definite = true
+                    resolved_basis = .Some(sz)
+                }
+                .Some(.Measure(avail)) => {
+                    keyword_main_available_space = .Some(avail)
+                }
+                .None => {}
+            }
+        } else {
+            let main_if_auto: Option<f32> = if flex_basis_style.is_auto() { main_size } else { .None }
+            let direct = opt_or(flex_basis_opt, main_if_auto)
+            if direct is .Some(fb) {
+                flex_items[idx].flex_basis_is_definite = true
+                resolved_basis = .Some(fb)
+            } else if flex_basis_style.is_auto() {
+                match resolve_sizing_keyword(
+                    flex_main(flex_items[idx].size_style, dir),
+                    main_stretch_size,
+                    percent_resolution_main_size,
+                    { h, b => tree.calc(h, b) },
+                ) {
+                    .Some(.Exact(sz)) => {
+                        flex_items[idx].flex_basis_is_definite = true
+                        resolved_basis = .Some(sz)
+                    }
+                    .Some(.Measure(avail)) => {
+                        keyword_main_available_space = .Some(avail)
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        if resolved_basis.is_none() && child_cross_size_is_definite {
+            match (flex_items[idx].aspect_ratio, ckd.cross(dir)) {
+                (.Some(ratio), .Some(cross_val)) => {
+                    flex_items[idx].flex_basis_is_definite = true
+                    let transferred = if dir.is_row() { cross_val * ratio } else { cross_val / ratio }
+                    resolved_basis = .Some(transferred)
+                }
+                _ => {}
+            }
+        }
+
+        let computed_flex_basis: f32 = match resolved_basis {
+            .Some(fb) => fb
+            .None => {
+                let default_main_avail: AvailableSpace = if flex_main(available_space, dir) is .MinContent {
+                    .MinContent
+                } else {
+                    .MaxContent
+                }
+                let child_available_space = Size.max_content_avail()
+                    .with_main(dir, keyword_main_available_space.unwrap_or(default_main_avail))
+                    .with_cross(dir, cross_axis_available_space)
+                tree.measure_child_size(
+                    child_node,
+                    ckd,
+                    child_parent_size,
+                    child_available_space,
+                    .ContentSize,
+                    dir.main_axis(),
+                    LINE_FALSE,
+                    measure,
+                )
+            }
+        }
+
+        let pb_main_sum = flex_items[idx].padding.main_axis_sum(dir) + flex_items[idx].border.main_axis_sum(dir)
+        let fb = f32_max(computed_flex_basis, pb_main_sum)
+        flex_items[idx].flex_basis = fb
+        flex_items[idx].inner_flex_basis = fb - pb_main_sum
+
+        let pb_axes_sums = flex_items[idx].padding.add(flex_items[idx].border).sum_axes().map { x => Option.Some(x) }
+        let overflow_min = flex_items[idx].overflow.map { ov => ov.maybe_into_automatic_min_size() }.to_size()
+        let style_min_main_size = flex_main(flex_items[idx].min_size.or(overflow_min), dir)
+
+        let resolved_min_main: f32 = match style_min_main_size {
+            .Some(mn) => mn
+            .None => {
+                let child_available_space = Size.min_content_avail().with_cross(dir, cross_axis_available_space)
+                let min_content_main_size = tree.measure_child_size(
+                    child_node,
+                    ckd,
+                    child_parent_size,
+                    child_available_space,
+                    .ContentSize,
+                    dir.main_axis(),
+                    LINE_FALSE,
+                    measure,
+                )
+                let clamped = f32_maybe_min(
+                    f32_maybe_min(min_content_main_size, flex_main(flex_items[idx].size, dir)),
+                    flex_main(transferred_max_size, dir),
+                )
+                f32_maybe_max(clamped, flex_main(pb_axes_sums, dir))
+            }
+        }
+        flex_items[idx].resolved_minimum_main_size = resolved_min_main
+
+        let hypothetical_inner_min_main = f32_maybe_max(
+            f32_maybe_max(resolved_min_main, flex_main(transferred_min_size, dir)),
+            flex_main(pb_axes_sums, dir),
+        )
+        let hypothetical_inner_main = f32_maybe_clamp(fb, .Some(hypothetical_inner_min_main), flex_main(transferred_max_size, dir))
+        let hypothetical_outer_main = hypothetical_inner_main + flex_items[idx].margin.main_axis_sum(dir)
+
+        flex_items[idx].hypothetical_inner_size.set_main(dir, hypothetical_inner_main)
+        flex_items[idx].hypothetical_outer_size.set_main(dir, hypothetical_outer_main)
+    }
+}
+
+// ===========================================================================
+// Step 5: Collect flex items into flex lines (greedy + balanced)
+// ===========================================================================
+
+priv fn flex_effective_wrap_avail(
+    constants: FlexAlgoConstants,
+    available_space: Size<AvailableSpace>,
+) -> AvailableSpace {
+    let dir = constants.dir
+    match flex_main(constants.max_size, dir) {
+        .Some(max_size) => {
+            let avail_raw = flex_main(available_space, dir).into_option().unwrap_or(max_size)
+            let avail = if constants.has_definite_main_size { avail_raw } else { f32_min(avail_raw, max_size) }
+            .Definite(f32_maybe_max(avail, flex_main(constants.min_size, dir)))
+        }
+        .None => {
+            if !dir.is_row() && !constants.has_definite_main_size && flex_main(available_space, dir).is_definite() {
+                .MaxContent
+            } else {
+                flex_main(available_space, dir)
+            }
+        }
+    }
+}
+
+priv fn flex_collect_lines(
+    constants: FlexAlgoConstants,
+    available_space: Size<AvailableSpace>,
+    flex_items: Vec<FlexItem>,
+) -> Vec<FlexLine> {
+    let n = flex_items.len()
+    if !constants.is_wrap || !constants.known_main_size_is_definite {
+        let lines: Vec<FlexLine> = Vec.with_capacity(1)
+        lines.push(FlexLine { start: 0, end: n, cross_size: 0.0, offset_cross: 0.0 })
+        return lines
+    }
+
+    let main_avail = flex_effective_wrap_avail(constants, available_space)
+    match main_avail {
+        .MaxContent => {
+            let lines: Vec<FlexLine> = Vec.with_capacity(1)
+            lines.push(FlexLine { start: 0, end: n, cross_size: 0.0, offset_cross: 0.0 })
+            lines
+        }
+        .MinContent => {
+            let lines: Vec<FlexLine> = Vec.with_capacity(n)
+            for i in 0..n {
+                lines.push(FlexLine { start: i, end: i + 1, cross_size: 0.0, offset_cross: 0.0 })
+            }
+            lines
+        }
+        .Definite(limit) => {
+            let lines: Vec<FlexLine> = Vec.with_capacity(1)
+            let main_gap = flex_main(constants.gap, constants.dir)
+            let pos: u64 = 0
+            while pos < n {
+                let line_len: f32 = 0.0
+                let end_idx = n
+                for i in pos..n {
+                    let gap_c = if i == pos { 0.0 } else { main_gap }
+                    line_len += flex_main(flex_items[i].hypothetical_outer_size, constants.dir) + gap_c
+                    if line_len > limit && i != pos {
+                        end_idx = i
+                        break
+                    }
+                }
+                lines.push(FlexLine { start: pos, end: end_idx, cross_size: 0.0, offset_cross: 0.0 })
+                pos = end_idx
+            }
+            lines
+        }
+    }
+}
+
+priv fn flex_collect_balanced_lines(
+    constants: FlexAlgoConstants,
+    available_space: Size<AvailableSpace>,
+    flex_items: Vec<FlexItem>,
+) -> Vec<FlexLine> {
+    let n = flex_items.len()
+    if n == 0 {
+        return []
+    }
+    let main_avail: AvailableSpace = if constants.known_main_size_is_definite {
+        flex_effective_wrap_avail(constants, available_space)
+    } else {
+        .MaxContent
+    }
+    if main_avail is .MinContent {
+        let lines: Vec<FlexLine> = Vec.with_capacity(n)
+        for i in 0..n {
+            lines.push(FlexLine { start: i, end: i + 1, cross_size: 0.0, offset_cross: 0.0 })
+        }
+        return lines
+    }
+
+    let line_break_size = main_avail.into_option().unwrap_or(std.f32.INFINITY)
+    let min_line_count: u64 = constants.line_count.unwrap_or(1).to_u64()
+    let item_sizes: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        item_sizes.push(flex_main(flex_items[i].hypothetical_outer_size, constants.dir))
+    }
+    let counts = flex_balanced_line_item_counts(item_sizes, line_break_size, flex_main(constants.gap, constants.dir), min_line_count)
+    let lines: Vec<FlexLine> = Vec.with_capacity(counts.len())
+    let pos: u64 = 0
+    for c in counts {
+        lines.push(FlexLine { start: pos, end: pos + c, cross_size: 0.0, offset_cross: 0.0 })
+        pos += c
+    }
+    assert pos == n
+    lines
+}
+
+// ===========================================================================
+// Known dimension definiteness for flex items
+// ===========================================================================
+
+priv fn flex_item_known_dimension_definiteness(constants: FlexAlgoConstants, item: FlexItem) -> Size<bool> {
+    let dir = constants.dir
+    let height_is_definite = if dir.is_row() {
+        let has_cross_auto = item.margin_is_auto.cross_start(dir) || item.margin_is_auto.cross_end(dir)
+        let cross_size = item.size_style.cross(dir)
+        let is_stretched = !has_cross_auto
+            && (cross_size.is_stretch() || (item.align_self == ALIGN_ITEMS_STRETCH && cross_size.is_auto()))
+        is_stretched || item.size.cross(dir).is_some()
+    } else {
+        constants.has_definite_main_size || item.flex_basis_is_definite
+    }
+    Size { width: true, height: height_is_definite }
+}
+
+// ===========================================================================
+// Container main size determination
+// ===========================================================================
+
+priv fn flex_item_definite_main_length(item: FlexItem, dir: FlexDirection) -> f32 {
+    let pb_sum = item.padding.add(item.border).main_axis_sum(dir)
+    f32_max(
+        f32_maybe_max(item.flex_basis, flex_main(item.min_size, dir)) + item.margin.main_axis_sum(dir),
+        pb_sum,
+    )
+}
+
+priv fn flex_longest_line_definite_length(
+    flex_items: Vec<FlexItem>,
+    lines: Vec<FlexLine>,
+    dir: FlexDirection,
+    main_gap: f32,
+) -> f32 {
+    if lines.is_empty() { return 0.0 }
+    let best: f32 = 0.0
+    let has_best = false
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let gap_sum = flex_sum_axis_gaps(main_gap, flex_line_len(line))
+        let total: f32 = 0.0
+        for idx in line.start..line.end {
+            total += flex_item_definite_main_length(flex_items[idx], dir)
+        }
+        let line_len = total + gap_sum
+        if !has_best || line_len > best {
+            best = line_len
+            has_best = true
+        }
+    }
+    best
+}
+
+priv fn flex_determine_container_main_size<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    available_space: Size<AvailableSpace>,
+    mut flex_items: Vec<FlexItem>,
+    lines: Vec<FlexLine>,
+    mut constants: FlexAlgoConstants,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) {
+    let dir = constants.dir
+    let main_content_box_inset = constants.content_box_inset.main_axis_sum(dir)
+
+    let outer_main_raw: f32 = match flex_main(constants.node_outer_size, dir) {
+        .Some(v) => v
+        .None => match flex_main(available_space, dir) {
+            .Definite(main_avail) => {
+                let main_gap = flex_main(constants.gap, dir)
+                let longest = flex_longest_line_definite_length(flex_items, lines, dir, main_gap)
+                let size = longest + main_content_box_inset
+                if constants.is_balance {
+                    let min_lc = constants.line_count.unwrap_or(1)
+                    let item_count: u64 = 0
+                    for li in 0..lines.len() { item_count += flex_line_len(lines[li]) }
+                    if item_count == 0 {
+                        size
+                    } else {
+                        let item_lengths: Vec<f32> = Vec.with_capacity(item_count)
+                        for li in 0..lines.len() {
+                            let line = lines[li]
+                            for idx in line.start..line.end {
+                                item_lengths.push(flex_item_definite_main_length(flex_items[idx], dir))
+                            }
+                        }
+                        let eff_min_lc: u64 = if min_lc < 1 { 1 } else { min_lc.to_u64() }
+                        let counts = flex_balanced_line_item_counts(item_lengths, std.f32.INFINITY, main_gap, eff_min_lc)
+                        let widest: f32 = 0.0
+                        let pos: u64 = 0
+                        for c in counts {
+                            let ll: f32 = flex_sum_axis_gaps(main_gap, c)
+                            for k in pos..(pos + c) { ll += item_lengths[k] }
+                            widest = f32_max(widest, ll)
+                            pos += c
+                        }
+                        let max_content_size = widest + main_content_box_inset
+                        f32_max(size, f32_min(max_content_size, main_avail))
+                    }
+                } else if lines.len() > 1 {
+                    f32_max(size, main_avail)
+                } else {
+                    size
+                }
+            }
+            .MinContent if constants.is_wrap => {
+                let longest = flex_longest_line_definite_length(flex_items, lines, dir, flex_main(constants.gap, dir))
+                longest + main_content_box_inset
+            }
+            .MinContent | .MaxContent => {
+                let main_size: f32 = 0.0
+                for li in 0..lines.len() {
+                    let line = lines[li]
+                    for idx in line.start..line.end {
+                        let style_min = flex_main(flex_items[idx].min_size, dir)
+                        let margin_sum = flex_items[idx].margin.main_axis_sum(dir)
+                        let style_preferred = flex_main(flex_items[idx].size, dir)
+                        let style_max = flex_main(flex_items[idx].max_size, dir)
+                        let item_fb = flex_items[idx].flex_basis
+                        let item_resolved_min = flex_items[idx].resolved_minimum_main_size
+
+                        let clamping_basis: Option<f32> = if constants.is_row {
+                            maybe_max(.Some(item_fb), style_preferred)
+                        } else {
+                            .Some(item_fb)
+                        }
+                        let flex_basis_min: Option<f32> = if flex_items[idx].flex_shrink == 0.0 { clamping_basis } else { .None }
+                        let flex_basis_max: Option<f32> = if flex_items[idx].flex_grow == 0.0 { clamping_basis } else { .None }
+
+                        let min_main_size = f32_max(
+                            opt_or(maybe_max(style_min, flex_basis_min), flex_basis_min).unwrap_or(item_resolved_min),
+                            item_resolved_min,
+                        )
+                        let max_main_size = opt_or(maybe_min(style_max, flex_basis_max), flex_basis_max).unwrap_or(std.f32.INFINITY)
+
+                        let content_contribution: f32 = if max_main_size <= min_main_size {
+                            match style_preferred {
+                                .Some(pref) => f32_max(f32_min(pref, max_main_size), min_main_size) + margin_sum
+                                .None => min_main_size + margin_sum
+                            }
+                        } else if style_preferred is .Some(pref) && max_main_size <= pref {
+                            f32_max(f32_min(pref, max_main_size), min_main_size) + margin_sum
+                        } else if flex_item_is_scroll_container(flex_items[idx]) {
+                            item_fb + margin_sum
+                        } else if style_preferred is .Some(pref) {
+                            let item_pb_main = flex_items[idx].padding.main_axis_sum(dir) + flex_items[idx].border.main_axis_sum(dir)
+                            let inner_main = f32_max(pref, item_pb_main)
+                            if constants.is_row {
+                                f32_maybe_clamp(inner_main + margin_sum, style_min, style_max)
+                            } else {
+                                f32_maybe_clamp(f32_max(inner_main, item_fb) + margin_sum, style_min, style_max)
+                            }
+                        } else {
+                            let cross_parent = constants.node_inner_size.cross(dir)
+                            let child_min_cross = flex_items[idx].min_size.cross(dir)
+                            let child_max_cross = flex_items[idx].max_size.cross(dir)
+                            let margin_cross = flex_items[idx].margin.cross_axis_sum(dir)
+                            let cross_avail = available_space
+                                .cross(dir)
+                                .map_definite_value { val =>
+                                    f32_max(flex_divided_cross_space(constants, cross_parent.unwrap_or(val)) - margin_cross, 0.0)
+                                }
+                                .maybe_clamp(child_min_cross, child_max_cross)
+                            let child_avail = available_space.with_cross(dir, cross_avail)
+
+                            let ckd = flex_items[idx].size.with_main(dir, .None)
+                            let t_min = flex_items[idx].min_size.maybe_apply_aspect_ratio(flex_items[idx].aspect_ratio)
+                            let t_max = flex_items[idx].max_size.maybe_apply_aspect_ratio(flex_items[idx].aspect_ratio)
+                            ckd.set_cross(dir, maybe_clamp(ckd.cross(dir), t_min.cross(dir), t_max.cross(dir)))
+                            if flex_items[idx].align_self == ALIGN_ITEMS_STRETCH && ckd.cross(dir).is_none() {
+                                ckd.set_cross(dir, cross_avail.into_option())
+                            }
+
+                            let measured_main = tree.measure_child_size(
+                                flex_items[idx].node,
+                                ckd,
+                                constants.node_inner_size,
+                                child_avail,
+                                .ContentSize,
+                                dir.main_axis(),
+                                LINE_FALSE,
+                                measure,
+                            )
+
+                            let transferred_main: Option<f32> = match (flex_items[idx].aspect_ratio, ckd.cross(dir)) {
+                                (.Some(ratio), .Some(cross_v)) => .Some(if constants.is_row { cross_v * ratio } else { cross_v / ratio })
+                                _ => .None
+                            }
+                            let inner_main = f32_maybe_max(measured_main, transferred_main)
+                            if constants.is_row {
+                                f32_maybe_clamp(inner_main + margin_sum, style_min, style_max)
+                            } else {
+                                f32_maybe_clamp(f32_max(inner_main, item_fb) + margin_sum, style_min, style_max)
+                            }
+                        }
+
+                        let diff = content_contribution - margin_sum - item_fb
+                        flex_items[idx].content_flex_fraction = if diff > 0.0 {
+                            diff / f32_max(1.0, flex_items[idx].flex_grow)
+                        } else if diff < 0.0 {
+                            let scaled_shrink = f32_max(1.0, flex_items[idx].flex_shrink) * flex_items[idx].inner_flex_basis
+                            diff / scaled_shrink
+                        } else {
+                            0.0
+                        }
+                    }
+
+                    let floor_by_largest_item = constants.is_wrap && constants.is_row
+                    let largest_item_size: f32 = 0.0
+                    let item_main_size_sum: f32 = 0.0
+                    for idx in line.start..line.end {
+                        let ff = flex_items[idx].content_flex_fraction
+                        let flex_contrib: f32 = if ff > 0.0 {
+                            if flex_items[idx].flex_grow == 0.0 { 0.0 } else { f32_max(1.0, flex_items[idx].flex_grow) * ff }
+                        } else if ff < 0.0 {
+                            let scaled_shrink = f32_max(1.0, flex_items[idx].flex_shrink) * flex_items[idx].inner_flex_basis
+                            if scaled_shrink == 0.0 { 0.0 } else { scaled_shrink * ff }
+                        } else {
+                            0.0
+                        }
+                        let sz = f32_maybe_clamp(
+                            flex_items[idx].flex_basis + flex_contrib,
+                            .Some(flex_items[idx].resolved_minimum_main_size),
+                            flex_main(flex_items[idx].max_size, dir),
+                        ) + flex_items[idx].margin.main_axis_sum(dir)
+                        if floor_by_largest_item {
+                            let unclamped_contrib = if ff > 0.0 {
+                                f32_max(1.0, flex_items[idx].flex_grow) * ff
+                            } else {
+                                flex_contrib
+                            }
+                            let unclamped_sz = flex_items[idx].flex_basis + unclamped_contrib + flex_items[idx].margin.main_axis_sum(dir)
+                            largest_item_size = f32_max(largest_item_size, unclamped_sz)
+                        }
+                        item_main_size_sum += sz
+                    }
+                    let gap_sum = flex_sum_axis_gaps(flex_main(constants.gap, dir), flex_line_len(line))
+                    main_size = f32_max(main_size, f32_max(largest_item_size, item_main_size_sum + gap_sum))
+                }
+                main_size + main_content_box_inset
+            }
+        }
+    }
+
+    let outer_main = f32_max(
+        f32_maybe_clamp(outer_main_raw, flex_main(constants.min_size, dir), flex_main(constants.max_size, dir)),
+        main_content_box_inset - flex_pt_main(constants.scrollbar_gutter, dir),
+    )
+    let inner_main = f32_max(outer_main - main_content_box_inset, 0.0)
+    constants.container_size.set_main(dir, outer_main)
+    constants.inner_container_size.set_main(dir, inner_main)
+    constants.node_inner_size.set_main(dir, .Some(inner_main))
+}
+
+// ===========================================================================
+// Step 6: Resolve flexible lengths (§9.7)
+// ===========================================================================
+
+priv fn flex_resolve_flexible_lengths(
+    line: FlexLine,
+    mut flex_items: Vec<FlexItem>,
+    constants: FlexAlgoConstants,
+) {
+    let dir = constants.dir
+    let total_main_axis_gap = flex_sum_axis_gaps(flex_main(constants.gap, dir), flex_line_len(line))
+
+    let total_hypothetical_outer_main: f32 = 0.0
+    for idx in line.start..line.end {
+        total_hypothetical_outer_main += flex_main(flex_items[idx].hypothetical_outer_size, dir)
+    }
+    let used_flex_factor = total_main_axis_gap + total_hypothetical_outer_main
+    let container_inner_main = flex_main(constants.node_inner_size, dir).unwrap_or(0.0)
+    let growing = used_flex_factor < container_inner_main
+    let shrinking = used_flex_factor > container_inner_main
+    let exactly_sized = !growing && !shrinking
+
+    for idx in line.start..line.end {
+        let inner_target = flex_main(flex_items[idx].hypothetical_inner_size, dir)
+        flex_items[idx].target_size.set_main(dir, inner_target)
+
+        if exactly_sized
+            || (flex_items[idx].flex_grow == 0.0 && flex_items[idx].flex_shrink == 0.0)
+            || (growing && flex_items[idx].flex_basis > inner_target)
+            || (shrinking && flex_items[idx].flex_basis < inner_target)
+        {
+            flex_items[idx].frozen = true
+            let outer_target = inner_target + flex_items[idx].margin.main_axis_sum(dir)
+            flex_items[idx].outer_target_size.set_main(dir, outer_target)
+        }
+    }
+
+    if exactly_sized {
+        return
+    }
+
+    let init_items_space: f32 = 0.0
+    for idx in line.start..line.end {
+        if flex_items[idx].frozen {
+            init_items_space += flex_main(flex_items[idx].outer_target_size, dir)
+        } else {
+            init_items_space += flex_items[idx].flex_basis + flex_items[idx].margin.main_axis_sum(dir)
+        }
+    }
+    let init_used_space = total_main_axis_gap + init_items_space
+    let initial_free_space = opt_maybe_sub_f32(flex_main(constants.node_inner_size, dir), init_used_space).unwrap_or(0.0)
+
+    loop {
+        let all_frozen = true
+        let items_space: f32 = 0.0
+        let sum_flex_grow: f32 = 0.0
+        let sum_flex_shrink: f32 = 0.0
+
+        for idx in line.start..line.end {
+            if flex_items[idx].frozen {
+                items_space += flex_main(flex_items[idx].outer_target_size, dir)
+            } else {
+                all_frozen = false
+                items_space += flex_items[idx].flex_basis + flex_items[idx].margin.main_axis_sum(dir)
+                sum_flex_grow += flex_items[idx].flex_grow
+                sum_flex_shrink += flex_items[idx].flex_shrink
+            }
+        }
+        if all_frozen {
+            break
+        }
+
+        let used_space = total_main_axis_gap + items_space
+        let remaining_space = opt_maybe_sub_f32(flex_main(constants.node_inner_size, dir), used_space)
+        let free_space: f32 = if growing && sum_flex_grow < 1.0 {
+            f32_maybe_min(initial_free_space * sum_flex_grow, remaining_space)
+        } else if shrinking && sum_flex_shrink < 1.0 {
+            f32_maybe_max(initial_free_space * sum_flex_shrink, remaining_space)
+        } else {
+            remaining_space.unwrap_or(used_flex_factor - used_space)
+        }
+
+        if flex_f32_is_normal(free_space) {
+            if growing && sum_flex_grow > 0.0 {
+                for idx in line.start..line.end {
+                    if !flex_items[idx].frozen {
+                        let new_main = flex_items[idx].flex_basis + free_space * (flex_items[idx].flex_grow / sum_flex_grow)
+                        flex_items[idx].target_size.set_main(dir, new_main)
+                    }
+                }
+            } else if shrinking && sum_flex_shrink > 0.0 {
+                let sum_scaled_shrink: f32 = 0.0
+                for idx in line.start..line.end {
+                    if !flex_items[idx].frozen {
+                        sum_scaled_shrink += flex_items[idx].inner_flex_basis * flex_items[idx].flex_shrink
+                    }
+                }
+                if sum_scaled_shrink > 0.0 {
+                    for idx in line.start..line.end {
+                        if !flex_items[idx].frozen {
+                            let scaled = flex_items[idx].inner_flex_basis * flex_items[idx].flex_shrink
+                            let new_main = flex_items[idx].flex_basis + free_space * (scaled / sum_scaled_shrink)
+                            flex_items[idx].target_size.set_main(dir, new_main)
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_violation: f32 = 0.0
+        for idx in line.start..line.end {
+            if !flex_items[idx].frozen {
+                let resolved_min: Option<f32> = .Some(flex_items[idx].resolved_minimum_main_size)
+                let max_main = flex_main(flex_items[idx].max_size, dir)
+                let cur_main = flex_main(flex_items[idx].target_size, dir)
+                let clamped = f32_max(f32_maybe_clamp(cur_main, resolved_min, max_main), 0.0)
+                let viol = clamped - cur_main
+                flex_items[idx].violation = viol
+                flex_items[idx].target_size.set_main(dir, clamped)
+                flex_items[idx].outer_target_size.set_main(dir, clamped + flex_items[idx].margin.main_axis_sum(dir))
+                total_violation += viol
+            }
+        }
+
+        for idx in line.start..line.end {
+            if !flex_items[idx].frozen {
+                if total_violation > 0.0 {
+                    flex_items[idx].frozen = flex_items[idx].violation > 0.0
+                } else if total_violation < 0.0 {
+                    flex_items[idx].frozen = flex_items[idx].violation < 0.0
+                } else {
+                    flex_items[idx].frozen = true
+                }
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Step 7: Determine hypothetical cross size
+// ===========================================================================
+
+priv fn flex_determine_hypothetical_cross_size<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    line: FlexLine,
+    mut flex_items: Vec<FlexItem>,
+    constants: FlexAlgoConstants,
+    node_size: Size<Option<f32>>,
+    available_space: Size<AvailableSpace>,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) {
+    let dir = constants.dir
+    let line_cross_size_is_known = !constants.is_wrap && node_size.cross(dir).is_some()
+
+    for idx in line.start..line.end {
+        let pb_cross = flex_items[idx].padding.add(flex_items[idx].border).cross_axis_sum(dir)
+
+        if line_cross_size_is_known
+            && flex_item_is_stretched(flex_items[idx], dir)
+            && !flex_item_participates_in_baseline(flex_items[idx], dir)
+        {
+            continue
+        }
+
+        let child_avail_main = AvailableSpace.Definite(
+            f32_max(flex_main(constants.container_size, dir) - flex_items[idx].margin.main_axis_sum(dir), 0.0),
+        )
+
+        let t_min_cross = flex_items[idx].min_size.maybe_apply_aspect_ratio(flex_items[idx].aspect_ratio).cross(dir)
+        let t_max_cross = flex_items[idx].max_size.maybe_apply_aspect_ratio(flex_items[idx].aspect_ratio).cross(dir)
+
+        let child_cross = opt_maybe_max_f32(
+            maybe_clamp(flex_items[idx].size.cross(dir), t_min_cross, t_max_cross),
+            pb_cross,
+        )
+
+        let margin_cross = flex_items[idx].margin.cross_axis_sum(dir)
+        let child_avail_cross = available_space
+            .cross(dir)
+            .map_definite_value { val => f32_max(flex_divided_cross_space(constants, val) - margin_cross, 0.0) }
+            .maybe_clamp(t_min_cross, t_max_cross)
+            .maybe_max_f32(pb_cross)
+
+        let cross_stretch_size: Option<f32> = match constants.node_inner_size.cross(dir) {
+            .Some(v) => .Some(f32_max(flex_divided_cross_space(constants, v) - margin_cross, 0.0))
+            .None => .None
+        }
+
+        match resolve_sizing_keyword(
+            flex_items[idx].size_style.cross(dir),
+            cross_stretch_size,
+            constants.node_inner_size.cross(dir),
+            { h, b => tree.calc(h, b) },
+        ) {
+            .Some(.Measure(avail)) => {
+                child_avail_cross = avail
+            }
+            .Some(.Exact(sz)) => {
+                child_cross = opt_maybe_max_f32(
+                    maybe_clamp(.Some(sz), flex_items[idx].min_size.cross(dir), flex_items[idx].max_size.cross(dir)),
+                    pb_cross,
+                )
+            }
+            .None => {}
+        }
+
+        let child_inner_cross: f32 = match child_cross {
+            .Some(v) => v
+            .None => {
+                let kd: Size<Option<f32>> = Size {
+                    width: if constants.is_row { .Some(flex_items[idx].target_size.width) } else { child_cross }
+                    height: if constants.is_row { child_cross } else { .Some(flex_items[idx].target_size.height) }
+                }
+                let avail = Size {
+                    width: if constants.is_row { child_avail_main } else { child_avail_cross }
+                    height: if constants.is_row { child_avail_cross } else { child_avail_main }
+                }
+                let child_out = tree.compute_child_layout(
+                    flex_items[idx].node,
+                    LayoutInput {
+                        run_mode: .ComputeSize
+                        sizing_mode: .ContentSize
+                        axis: RequestedAxis.from_abs(dir.cross_axis())
+                        known_dimensions: kd
+                        known_dimensions_are_definite: flex_item_known_dimension_definiteness(constants, flex_items[idx])
+                        parent_size: constants.node_inner_size
+                        available_space: avail
+                        vertical_margins_are_collapsible: LINE_FALSE
+                    },
+                    measure,
+                )
+                let measured = child_out.size.get_abs(dir.cross_axis())
+                f32_max(f32_maybe_clamp(measured, t_min_cross, t_max_cross), pb_cross)
+            }
+        }
+        let child_outer_cross = child_inner_cross + margin_cross
+        flex_items[idx].hypothetical_inner_size.set_cross(dir, child_inner_cross)
+        flex_items[idx].hypothetical_outer_size.set_cross(dir, child_outer_cross)
+    }
+}
+
+// ===========================================================================
+// Child baselines
+// ===========================================================================
+
+priv fn flex_calculate_children_baselines<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node_size: Size<Option<f32>>,
+    available_space: Size<AvailableSpace>,
+    flex_lines: Vec<FlexLine>,
+    mut flex_items: Vec<FlexItem>,
+    constants: FlexAlgoConstants,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) {
+    if !constants.is_row {
+        return
+    }
+    let dir = constants.dir
+
+    for li in 0..flex_lines.len() {
+        let line = flex_lines[li]
+        let baseline_count: u64 = 0
+        for idx in line.start..line.end {
+            if flex_item_participates_in_baseline(flex_items[idx], dir) {
+                baseline_count += 1
+            }
+        }
+        if baseline_count <= 1 {
+            continue
+        }
+
+        for idx in line.start..line.end {
+            if !flex_item_participates_in_baseline(flex_items[idx], dir) {
+                continue
+            }
+            let kd: Size<Option<f32>> = Size {
+                width: .Some(flex_items[idx].target_size.width)
+                height: .Some(flex_items[idx].hypothetical_inner_size.height)
+            }
+            let raw_avail = Size {
+                width: AvailableSpace.Definite(constants.container_size.width)
+                height: available_space.height.maybe_set(node_size.height)
+            }
+            let child_avail = size_avail_maybe_max_f32(
+                size_avail_maybe_sub_f32(raw_avail, flex_items[idx].margin.sum_axes()),
+                SIZE_ZERO,
+            )
+            let out = tree.compute_child_layout(
+                flex_items[idx].node,
+                LayoutInput {
+                    run_mode: .PerformLayout
+                    sizing_mode: .ContentSize
+                    axis: .Both
+                    known_dimensions: kd
+                    known_dimensions_are_definite: flex_item_known_dimension_definiteness(constants, flex_items[idx])
+                    parent_size: constants.node_inner_size
+                    available_space: child_avail
+                    vertical_margins_are_collapsible: LINE_FALSE
+                },
+                measure,
+            )
+            let h = out.size.height
+            let bl = child_first_baseline(out.baselines.first, h, flex_items[idx].overflow.y).unwrap_or(h)
+            flex_items[idx].baseline = bl + flex_items[idx].margin.top
+        }
+    }
+}
+
+// ===========================================================================
+// Step 8: Calculate cross size of each flex line
+// ===========================================================================
+
+priv fn flex_calculate_cross_size(
+    mut flex_lines: Vec<FlexLine>,
+    flex_items: Vec<FlexItem>,
+    node_size: Size<Option<f32>>,
+    constants: FlexAlgoConstants,
+) {
+    let dir = constants.dir
+    if !constants.is_wrap && node_size.cross(dir).is_some() {
+        let pb_cross = constants.content_box_inset.cross_axis_sum(dir)
+        let clamped = maybe_clamp(node_size.cross(dir), constants.min_size.cross(dir), constants.max_size.cross(dir))
+        flex_lines[0].cross_size = opt_maybe_max_f32(opt_maybe_sub_f32(clamped, pb_cross), 0.0).unwrap_or(0.0)
+    } else {
+        for line in mut flex_lines {
+            let max_baseline: f32 = 0.0
+            for idx in line.start..line.end {
+                max_baseline = f32_max(max_baseline, flex_items[idx].baseline)
+            }
+            let max_cross: f32 = 0.0
+            for idx in line.start..line.end {
+                let outer_cross = flex_items[idx].hypothetical_outer_size.cross(dir)
+                let eff = if flex_item_participates_in_baseline(flex_items[idx], dir) {
+                    max_baseline - flex_items[idx].baseline + outer_cross
+                } else {
+                    outer_cross
+                }
+                max_cross = f32_max(max_cross, eff)
+            }
+            line.cross_size = max_cross
+        }
+
+        if !constants.is_wrap {
+            let pb_cross = constants.content_box_inset.cross_axis_sum(dir)
+            let lo = opt_maybe_sub_f32(constants.min_size.cross(dir), pb_cross)
+            let hi = opt_maybe_sub_f32(constants.max_size.cross(dir), pb_cross)
+            flex_lines[0].cross_size = f32_maybe_clamp(flex_lines[0].cross_size, lo, hi)
+        }
+    }
+}
+
+// ===========================================================================
+// Step 9: Handle align-content: stretch
+// ===========================================================================
+
+priv fn flex_handle_align_content_stretch(
+    mut flex_lines: Vec<FlexLine>,
+    node_size: Size<Option<f32>>,
+    constants: FlexAlgoConstants,
+) {
+    if constants.align_content == ALIGN_CONTENT_STRETCH {
+        let dir = constants.dir
+        let pb_cross = constants.content_box_inset.cross_axis_sum(dir)
+        let cross_min = constants.min_size.cross(dir)
+        let cross_max = constants.max_size.cross(dir)
+        let container_min_inner_cross = opt_maybe_max_f32(
+            opt_maybe_sub_f32(
+                maybe_clamp(opt_or(node_size.cross(dir), cross_min), cross_min, cross_max),
+                pb_cross,
+            ),
+            0.0,
+        ).unwrap_or(0.0)
+
+        let total_cross_gap = flex_sum_axis_gaps(constants.gap.cross(dir), flex_lines.len())
+        let lines_total_cross: f32 = total_cross_gap
+        for li in 0..flex_lines.len() {
+            lines_total_cross += flex_lines[li].cross_size
+        }
+
+        if lines_total_cross < container_min_inner_cross && !flex_lines.is_empty() {
+            let addition = (container_min_inner_cross - lines_total_cross) / flex_lines.len().to_f32()
+            for line in mut flex_lines {
+                line.cross_size += addition
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Step 11: Determine used cross size
+// ===========================================================================
+
+priv fn flex_determine_used_cross_size<Ctx: std.Storable>(
+    tree: TaffyTree<Ctx>,
+    flex_lines: Vec<FlexLine>,
+    mut flex_items: Vec<FlexItem>,
+    constants: FlexAlgoConstants,
+) {
+    let dir = constants.dir
+    for li in 0..flex_lines.len() {
+        let line = flex_lines[li]
+        let line_cross = line.cross_size
+        for idx in line.start..line.end {
+            let used_cross: f32 = if flex_item_is_stretched(flex_items[idx], dir) {
+                let cs: view Style = tree.get_style(flex_items[idx].node)
+                let bsa = flex_item_box_sizing_adj(flex_items[idx], cs.box_sizing)
+                let max_no_ar = size_opt_maybe_add_f32(
+                    size_lpa_maybe_resolve(cs.max_size, constants.node_inner_size, { h, b => tree.calc(h, b) }),
+                    bsa,
+                )
+                let raw = f32_max(line_cross - flex_items[idx].margin.cross_axis_sum(dir), 0.0)
+                f32_maybe_clamp(raw, flex_items[idx].min_size.cross(dir), max_no_ar.cross(dir))
+            } else {
+                flex_items[idx].hypothetical_inner_size.cross(dir)
+            }
+            flex_items[idx].target_size.set_cross(dir, used_cross)
+            flex_items[idx].outer_target_size.set_cross(dir, used_cross + flex_items[idx].margin.cross_axis_sum(dir))
+        }
+    }
+}
+
+// ===========================================================================
+// Step 12: Distribute remaining free space (main-axis alignment)
+// ===========================================================================
+
+priv fn flex_distribute_remaining_free_space(
+    flex_lines: Vec<FlexLine>,
+    mut flex_items: Vec<FlexItem>,
+    constants: FlexAlgoConstants,
+) {
+    let dir = constants.dir
+    let layout_reverse = dir.is_reverse()
+    let gap = flex_main(constants.gap, dir)
+
+    for li in 0..flex_lines.len() {
+        let line = flex_lines[li]
+        let num_items = flex_line_len(line)
+        let total_main_gap = flex_sum_axis_gaps(gap, num_items)
+        let used_space: f32 = total_main_gap
+        let num_auto_margins: u32 = 0
+
+        for idx in line.start..line.end {
+            used_space += flex_main(flex_items[idx].outer_target_size, dir)
+            if flex_items[idx].margin_is_auto.main_start(dir) { num_auto_margins += 1 }
+            if flex_items[idx].margin_is_auto.main_end(dir) { num_auto_margins += 1 }
+        }
+
+        let free_space = flex_main(constants.inner_container_size, dir) - used_space
+
+        if free_space > 0.0 && num_auto_margins > 0 {
+            let m = free_space / num_auto_margins.to_f32()
+            for idx in line.start..line.end {
+                if flex_items[idx].margin_is_auto.main_start(dir) {
+                    if constants.is_row {
+                        flex_items[idx].margin.left = m
+                    } else {
+                        flex_items[idx].margin.top = m
+                    }
+                }
+                if flex_items[idx].margin_is_auto.main_end(dir) {
+                    if constants.is_row {
+                        flex_items[idx].margin.right = m
+                    } else {
+                        flex_items[idx].margin.bottom = m
+                    }
+                }
+            }
+            free_space = 0.0
+        }
+
+        let justify_mode = apply_alignment_fallback(free_space, num_items, constants.justify_content)
+
+        if layout_reverse {
+            let pos_in_line: u64 = 0
+            let idx = line.end
+            while idx > line.start {
+                idx -= 1
+                let align_pos: AlignmentPosition = if pos_in_line == 0 { .First } else { .Subsequent }
+                flex_items[idx].offset_main = compute_alignment_offset(free_space, num_items, gap, justify_mode, layout_reverse, align_pos)
+                pos_in_line += 1
+            }
+        } else {
+            for idx in line.start..line.end {
+                let align_pos: AlignmentPosition = if idx == line.start { .First } else { .Subsequent }
+                flex_items[idx].offset_main = compute_alignment_offset(free_space, num_items, gap, justify_mode, layout_reverse, align_pos)
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Steps 13 & 14: Resolve cross-axis auto margins & align items
+// ===========================================================================
+
+priv fn flex_align_item_along_cross_axis(
+    child: FlexItem,
+    free_space: f32,
+    max_baseline: f32,
+    max_baseline_to_bottom: f32,
+    constants: FlexAlgoConstants,
+) -> f32 {
+    let cross_should_reverse = constants.is_column && constants.layout_direction.is_rtl()
+    let align_kw: AlignItemsKeyword = if child.align_self.is_safe() && free_space < 0.0 {
+        .Start
+    } else {
+        child.align_self.keyword
+    }
+
+    match align_kw {
+        .Start => if cross_should_reverse { free_space } else { 0.0 }
+        .FlexStart => if constants.is_wrap_reverse != cross_should_reverse { free_space } else { 0.0 }
+        .End => if cross_should_reverse { 0.0 } else { free_space }
+        .FlexEnd => if constants.is_wrap_reverse != cross_should_reverse { 0.0 } else { free_space }
+        .Center => free_space / 2.0
+        .Baseline => {
+            if constants.is_row {
+                if constants.is_wrap_reverse {
+                    let line_cross = free_space + child.outer_target_size.cross(constants.dir)
+                    line_cross - max_baseline_to_bottom - child.baseline
+                } else {
+                    max_baseline - child.baseline
+                }
+            } else {
+                let bl_col_rev = cross_should_reverse && !constants.is_wrap
+                if constants.is_wrap_reverse != bl_col_rev { free_space } else { 0.0 }
+            }
+        }
+        .Stretch => if constants.is_wrap_reverse != cross_should_reverse { free_space } else { 0.0 }
+        .Normal | .SelfStart | .SelfEnd => {
+            assert false
+            0.0
+        }
+    }
+}
+
+priv fn flex_resolve_cross_axis_auto_margins(
+    flex_lines: Vec<FlexLine>,
+    mut flex_items: Vec<FlexItem>,
+    constants: FlexAlgoConstants,
+) {
+    let dir = constants.dir
+    for li in 0..flex_lines.len() {
+        let line = flex_lines[li]
+        let line_cross = line.cross_size
+        let max_baseline: f32 = 0.0
+        let max_bl_to_bottom: f32 = 0.0
+
+        for idx in line.start..line.end {
+            max_baseline = f32_max(max_baseline, flex_items[idx].baseline)
+            if flex_item_participates_in_baseline(flex_items[idx], dir) {
+                let dist = flex_items[idx].outer_target_size.cross(dir) - flex_items[idx].baseline
+                max_bl_to_bottom = f32_max(max_bl_to_bottom, dist)
+            }
+        }
+
+        for idx in line.start..line.end {
+            let free_space = line_cross - flex_items[idx].outer_target_size.cross(dir)
+            let auto_start = flex_items[idx].margin_is_auto.cross_start(dir)
+            let auto_end = flex_items[idx].margin_is_auto.cross_end(dir)
+
+            if auto_start && auto_end {
+                if constants.is_row {
+                    flex_items[idx].margin.top = free_space / 2.0
+                    flex_items[idx].margin.bottom = free_space / 2.0
+                } else {
+                    flex_items[idx].margin.left = free_space / 2.0
+                    flex_items[idx].margin.right = free_space / 2.0
+                }
+            } else if auto_start {
+                if constants.is_row {
+                    flex_items[idx].margin.top = free_space
+                } else {
+                    flex_items[idx].margin.left = free_space
+                }
+            } else if auto_end {
+                if constants.is_row {
+                    flex_items[idx].margin.bottom = free_space
+                } else {
+                    flex_items[idx].margin.right = free_space
+                }
+            } else {
+                flex_items[idx].offset_cross = flex_align_item_along_cross_axis(
+                    flex_items[idx],
+                    free_space,
+                    max_baseline,
+                    max_bl_to_bottom,
+                    constants,
+                )
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// Step 15: Container cross size
+// ===========================================================================
+
+priv fn flex_determine_container_cross_size(
+    flex_lines: Vec<FlexLine>,
+    node_size: Size<Option<f32>>,
+    mut constants: FlexAlgoConstants,
+) -> f32 {
+    let dir = constants.dir
+    let total_cross_gap = flex_sum_axis_gaps(constants.gap.cross(dir), flex_lines.len())
+    let total_line_cross: f32 = 0.0
+    for li in 0..flex_lines.len() {
+        total_line_cross += flex_lines[li].cross_size
+    }
+
+    let pb_sum = constants.content_box_inset.cross_axis_sum(dir)
+    let cross_gutter = constants.scrollbar_gutter.cross(dir)
+    let min_cross = constants.min_size.cross(dir)
+    let max_cross = constants.max_size.cross(dir)
+    let raw_outer = node_size.cross(dir).unwrap_or(total_line_cross + total_cross_gap + pb_sum)
+    let outer = f32_max(f32_maybe_clamp(raw_outer, min_cross, max_cross), pb_sum - cross_gutter)
+    let inner = f32_max(outer - pb_sum, 0.0)
+
+    constants.container_size.set_cross(dir, outer)
+    constants.inner_container_size.set_cross(dir, inner)
+    total_line_cross
+}
+
+// ===========================================================================
+// Step 16: Align flex lines per align-content
+// ===========================================================================
+
+priv fn flex_align_lines_per_align_content(
+    mut flex_lines: Vec<FlexLine>,
+    constants: FlexAlgoConstants,
+    total_cross_size: f32,
+) {
+    let num_lines = flex_lines.len()
+    let gap = constants.gap.cross(constants.dir)
+    let total_cross_gap = flex_sum_axis_gaps(gap, num_lines)
+    let free_space = constants.inner_container_size.cross(constants.dir) - total_cross_size - total_cross_gap
+    let align_mode = apply_alignment_fallback(free_space, num_lines, constants.align_content)
+
+    if constants.is_wrap_reverse {
+        let pos: u64 = 0
+        let li = num_lines
+        while li > 0 {
+            li -= 1
+            let ap: AlignmentPosition = if pos == 0 { .First } else { .Subsequent }
+            flex_lines[li].offset_cross = compute_alignment_offset(free_space, num_lines, gap, align_mode, constants.is_wrap_reverse, ap)
+            pos += 1
+        }
+    } else {
+        for li in 0..num_lines {
+            let ap: AlignmentPosition = if li == 0 { .First } else { .Subsequent }
+            flex_lines[li].offset_cross = compute_alignment_offset(free_space, num_lines, gap, align_mode, constants.is_wrap_reverse, ap)
+        }
+    }
+}
+
+// ===========================================================================
+// Final layout pass
+// ===========================================================================
+
+priv fn flex_calculate_item<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    mut item: FlexItem,
+    mut total_offset_main: f32,
+    total_offset_cross: f32,
+    line_offset_cross: f32,
+    mut total_overflow_rect: Rect<f32>,
+    overflow_container: ScrollableOverflowContainer,
+    constants: FlexAlgoConstants,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) {
+    let container_size = constants.container_size
+    let node_inner_size = constants.node_inner_size
+    let dir = constants.dir
+    let layout_direction = constants.layout_direction
+    let kd_def = flex_item_known_dimension_definiteness(constants, item)
+
+    let child_avail = container_size.sub(item.margin.sum_axes()).map { s => AvailableSpace.Definite(f32_max(s, 0.0)) }
+    let layout_output = tree.compute_child_layout(
+        item.node,
+        LayoutInput {
+            run_mode: .PerformLayout
+            sizing_mode: .ContentSize
+            axis: .Both
+            known_dimensions: item.target_size.map { s => Option.Some(s) }
+            known_dimensions_are_definite: kd_def
+            parent_size: node_inner_size
+            available_space: child_avail
+            vertical_margins_are_collapsible: LINE_FALSE
+        },
+        measure,
+    )
+    let size = layout_output.size
+    let scrollable_overflow_rect = layout_output.scrollable_overflow_rect
+
+    let is_rtl_row = dir.is_row() && layout_direction.is_rtl()
+    let is_rtl_col = dir.is_column() && layout_direction.is_rtl()
+    let main_rel = flex_main(item.relative_inset, dir)
+    let cross_rel = item.relative_inset.cross(dir)
+    let eff_line_off_cross = if is_rtl_col { 0.0 } else { line_offset_cross }
+
+    let offset_main: f32 = if is_rtl_row {
+        total_offset_main - item.offset_main - item.margin.main_end(dir) - main_rel - size.width
+    } else {
+        total_offset_main + item.offset_main + item.margin.main_start(dir) + main_rel
+    }
+    let offset_cross = total_offset_cross
+        + item.offset_cross
+        + eff_line_off_cross
+        + item.margin.cross_start(dir)
+        + cross_rel
+
+    let inner_baseline = child_first_baseline(layout_output.baselines.first, size.height, item.overflow.y).unwrap_or(size.height)
+    if dir.is_row() {
+        let bl_off_cross = total_offset_cross + item.offset_cross + eff_line_off_cross + item.margin.cross_start(dir)
+        item.baseline = bl_off_cross + inner_baseline
+    } else {
+        let bl_off_main = total_offset_main + item.offset_main + item.margin.main_start(dir)
+        item.baseline = bl_off_main + inner_baseline
+    }
+
+    let location = if dir.is_row() {
+        Point { x: offset_main, y: offset_cross }
+    } else {
+        Point { x: offset_cross, y: offset_main }
+    }
+    let scrollbar_size = Size {
+        width: if item.overflow.y is .Scroll { item.scrollbar_width } else { 0.0 }
+        height: if item.overflow.x is .Scroll { item.scrollbar_width } else { 0.0 }
+    }
+
+    tree.set_unrounded_layout(
+        item.node,
+        Layout {
+            order: item.order
+            location
+            size
+            scrollable_overflow_rect
+            scrollbar_size
+            border: item.border
+            padding: item.padding
+            margin: item.margin
+        },
+    )
+
+    let bubbled = layout_output.oof_candidates.take()
+    if !bubbled.is_empty() {
+        bubbled.translate(location)
+    }
+    item.oof_candidates = move bubbled
+
+    if is_rtl_row {
+        total_offset_main -= item.offset_main + item.margin.main_axis_sum(dir) + flex_main(size, dir)
+    } else {
+        total_offset_main += item.offset_main + item.margin.main_axis_sum(dir) + flex_main(size, dir)
+    }
+
+    let contrib_loc = Point {
+        x: location.x - constants.padding_box_inset.left
+        y: location.y - constants.padding_box_inset.top
+    }
+    let contrib = compute_scrollable_overflow_contribution(
+        contrib_loc,
+        size,
+        scrollable_overflow_rect.rect(),
+        item.border,
+        item.overflow,
+        item.contain,
+        overflow_container,
+        item.margin,
+    )
+    total_overflow_rect = total_overflow_rect.union(contrib)
+}
+
+priv fn flex_calculate_layout_line<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    line: FlexLine,
+    mut flex_items: Vec<FlexItem>,
+    mut total_offset_cross: f32,
+    mut overflow_rect: Rect<f32>,
+    overflow_container: ScrollableOverflowContainer,
+    constants: FlexAlgoConstants,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) {
+    let dir = constants.dir
+    let layout_direction = constants.layout_direction
+    let total_offset_main: f32 = if layout_direction.is_rtl() && dir.is_row() {
+        constants.container_size.width - constants.content_box_inset.main_end(dir)
+    } else {
+        constants.content_box_inset.main_start(dir)
+    }
+    let line_offset_cross = line.offset_cross
+    let is_rtl_col = layout_direction.is_rtl() && dir.is_column()
+
+    if is_rtl_col {
+        total_offset_cross -= line_offset_cross + line.cross_size
+    }
+
+    if dir.is_reverse() {
+        let idx = line.end
+        while idx > line.start {
+            idx -= 1
+            flex_calculate_item(
+                mut tree,
+                mut flex_items[idx],
+                mut total_offset_main,
+                total_offset_cross,
+                line_offset_cross,
+                mut overflow_rect,
+                overflow_container,
+                constants,
+                measure,
+            )
+        }
+    } else {
+        for idx in line.start..line.end {
+            flex_calculate_item(
+                mut tree,
+                mut flex_items[idx],
+                mut total_offset_main,
+                total_offset_cross,
+                line_offset_cross,
+                mut overflow_rect,
+                overflow_container,
+                constants,
+                measure,
+            )
+        }
+    }
+
+    if !is_rtl_col {
+        total_offset_cross += line_offset_cross + line.cross_size
+    }
+}
+
+priv fn flex_final_layout_pass<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    flex_lines: Vec<FlexLine>,
+    mut flex_items: Vec<FlexItem>,
+    constants: FlexAlgoConstants,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> Rect<f32> {
+    let client_size = constants.container_size
+        .sub(constants.border.sum_axes())
+        .sub(Size { width: constants.scrollbar_gutter.x, height: constants.scrollbar_gutter.y })
+    let overflow_container = ScrollableOverflowContainer {
+        parent_is_scroll_container: constants.is_scroll_container
+        parent_size: client_size
+        reversed: flex_scroll_origin_reversed(constants)
+        padding: constants.padding
+    }
+
+    let total_offset_cross: f32 = if constants.is_column && constants.layout_direction.is_rtl() {
+        constants.container_size.width - constants.content_box_inset.cross_end(constants.dir)
+    } else {
+        constants.content_box_inset.cross_start(constants.dir)
+    }
+
+    let overflow_rect = RECT_ZERO
+
+    if constants.is_wrap_reverse {
+        let li = flex_lines.len()
+        while li > 0 {
+            li -= 1
+            flex_calculate_layout_line(
+                mut tree,
+                flex_lines[li],
+                mut flex_items,
+                mut total_offset_cross,
+                mut overflow_rect,
+                overflow_container,
+                constants,
+                measure,
+            )
+        }
+    } else {
+        for li in 0..flex_lines.len() {
+            flex_calculate_layout_line(
+                mut tree,
+                flex_lines[li],
+                mut flex_items,
+                mut total_offset_cross,
+                mut overflow_rect,
+                overflow_container,
+                constants,
+                measure,
+            )
+        }
+    }
+
+    let client_w = f32_max(
+        constants.container_size.width - constants.border.horizontal_axis_sum() - constants.scrollbar_gutter.x,
+        0.0,
+    )
+    if constants.layout_direction.is_rtl() {
+        overflow_rect = overflow_rect.union(Rect { left: 0.0, right: client_w, top: 0.0, bottom: 0.0 })
+    }
+    if constants.is_scroll_container {
+        let pad_left = constants.content_box_inset.left - constants.border.left - constants.scrollbar_gutter.x
+        let pad_right = constants.content_box_inset.right - constants.border.right - constants.scrollbar_gutter.x
+        let pad_bottom = constants.content_box_inset.bottom - constants.border.bottom - constants.scrollbar_gutter.y
+        overflow_rect = overflow_rect.union(Rect {
+            left: if constants.layout_direction.is_rtl() { f32_min(client_w - pad_left, 0.0) } else { 0.0 }
+            right: if constants.layout_direction.is_rtl() { client_w } else { pad_right }
+            top: 0.0
+            bottom: pad_bottom
+        })
+    }
+    overflow_rect
+}
+
+// ===========================================================================
+// Out-of-flow candidate collection
+// ===========================================================================
+
+priv fn flex_cross_static_edge(
+    keyword: AlignItemsKeyword,
+    cross_is_rtl: bool,
+    cross_flex_start_reversed: bool,
+) -> AxisStaticEdge {
+    match keyword {
+        .Start | .Baseline => if !cross_is_rtl { .Start } else { .End }
+        .End => if cross_is_rtl { .Start } else { .End }
+        .Stretch | .FlexStart => if !cross_flex_start_reversed { .Start } else { .End }
+        .FlexEnd => if cross_flex_start_reversed { .Start } else { .End }
+        .Center => .Center
+        .Normal | .SelfStart | .SelfEnd => {
+            assert false
+            .Start
+        }
+    }
+}
+
+priv fn flex_collect_oof_candidates<Ctx: std.Storable>(
+    tree: TaffyTree<Ctx>,
+    node: NodeId,
+    constants: FlexAlgoConstants,
+    mut flex_items: Vec<FlexItem>,
+    mut candidates: OofCandidates,
+) {
+    let dir = constants.dir
+    let container_size = constants.container_size
+    let content_box_inset = constants.content_box_inset
+
+    let main_is_rtl = constants.is_row && constants.layout_direction.is_rtl()
+    let cross_is_rtl = !constants.is_row && constants.layout_direction.is_rtl()
+    let main_flex_start_rev = dir.is_reverse() != main_is_rtl
+    let cross_flex_start_rev = constants.is_wrap_reverse != cross_is_rtl
+
+    let main_area = Line {
+        start: content_box_inset.main_start(dir)
+        end: flex_main(container_size, dir) - content_box_inset.main_end(dir)
+    }
+    let cross_area = Line {
+        start: content_box_inset.cross_start(dir)
+        end: container_size.cross(dir) - content_box_inset.cross_end(dir)
+    }
+
+    let item_cursor: u64 = 0
+    let child_count = tree.child_count(node)
+
+    for order in 0..child_count {
+        let child = tree.get_child_id(node, order)
+        let cs: view Style = tree.get_style(child)
+        let position = cs.position
+        if cs.box_generation_mode() is .None {
+            continue
+        }
+        if !position.is_out_of_flow() {
+            while item_cursor < flex_items.len() && flex_items[item_cursor].order < order.to_u32() {
+                item_cursor += 1
+            }
+            if item_cursor < flex_items.len() && flex_items[item_cursor].order == order.to_u32() {
+                if !flex_items[item_cursor].oof_candidates.is_empty() {
+                    candidates.append(mut flex_items[item_cursor].oof_candidates)
+                }
+                item_cursor += 1
+            }
+            continue
+        }
+
+        let align_self = flex_resolve_normal_alignment(cs.align_self.unwrap_or(constants.align_items))
+            .resolve_self_relative(cs.direction, constants.layout_direction, constants.is_column)
+
+        let main_kw = constants.justify_content.keyword
+        let main_edge: AxisStaticEdge = match main_kw {
+            .Start => if !main_is_rtl { .Start } else { .End }
+            .End => if main_is_rtl { .Start } else { .End }
+            .SpaceBetween | .Normal | .Stretch | .FlexStart => if !main_flex_start_rev { .Start } else { .End }
+            .FlexEnd => if main_flex_start_rev { .Start } else { .End }
+            .SpaceEvenly | .SpaceAround | .Center => .Center
+        }
+
+        let cross = AxisStaticPosition {
+            area: cross_area
+            align: AxisStaticAlign {
+                keyword: flex_cross_static_edge(align_self.keyword, cross_is_rtl, cross_flex_start_rev)
+                safety: align_self.safety
+                fallback: flex_cross_static_edge(resolve_self_alignment_safety(align_self, true), cross_is_rtl, cross_flex_start_rev)
+            }
+        }
+        let main = AxisStaticPosition {
+            area: main_area
+            align: AxisStaticAlign.from_keyword(main_edge)
+        }
+        let static_position = if constants.is_row {
+            Point { x: main, y: cross }
+        } else {
+            Point { x: cross, y: main }
+        }
+        candidates.push(OofCandidate { node: child, order: order.to_u32(), position, static_position })
+    }
+}
+
+// ===========================================================================
+// Flexbox Level 2 Balanced Line Breaking (`flex-wrap: balance`)
+// Exact port of `mod balance` in Taffy v0.17.0 src/compute/flexbox.rs
+// ===========================================================================
+
+priv const BALANCE_INFEASIBLE: f64 = std.f64.INFINITY
+
+priv fn balance_to_size(value: f32) -> f64 {
+    let v = value.to_f64()
+    let hi = std.f32.MAX.to_f64()
+    if v < 0.0 || std.f64.is_nan(v) {
+        0.0
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv struct BalanceLineSizes {
+    sums: Vec<f64>
+    is_zero: Vec<bool>
+    gap_between_items: f64
+    limit: f64
+}
+
+priv fn balance_line_size(s: BalanceLineSizes, start: u64, end: u64) -> f64 {
+    let start_sum = if start == 0 { 0.0 } else { s.sums[start - 1] }
+    s.sums[end] - start_sum - s.gap_between_items
+}
+
+priv fn balance_line_cost(s: BalanceLineSizes, start: u64, end: u64) -> f64 {
+    let size = balance_line_size(s, start, end)
+    if end > start && size > s.limit {
+        return BALANCE_INFEASIBLE
+    }
+    size * size
+}
+
+priv fn balance_suffix_greedy_line_counts(s: BalanceLineSizes) -> Vec<u32> {
+    let item_count = s.sums.len()
+    let counts: Vec<u32> = Vec.with_capacity(item_count + 1)
+    for _i in 0..(item_count + 1) {
+        counts.push(0)
+    }
+    let line_end = item_count
+    let start = item_count
+    while start > 0 {
+        start -= 1
+        while line_end > start + 1 && balance_line_size(s, start, line_end - 1) > s.limit {
+            line_end -= 1
+        }
+        counts[start] = 1 + counts[line_end]
+    }
+    counts
+}
+
+priv fn balance_fit_ends(s: BalanceLineSizes) -> Vec<u32> {
+    let item_count = s.sums.len()
+    let fit_ends: Vec<u32> = Vec.with_capacity(item_count)
+    let fit_end: u64 = 0
+    for start in 0..item_count {
+        if fit_end < start {
+            fit_end = start
+        }
+        while fit_end + 1 < item_count && balance_line_size(s, start, fit_end + 1) <= s.limit {
+            fit_end += 1
+        }
+        fit_ends.push(fit_end.to_u32())
+    }
+    fit_ends
+}
+
+/// Binary search: first index `i` in `lo..hi` where `arr[i].to_u64() >= threshold`.
+priv fn balance_partition_lt(arr: Vec<u32>, lo: u64, hi: u64, threshold: u64) -> u64 {
+    let l = lo
+    let r = hi
+    while l < r {
+        let mid = l + (r - l) / 2
+        if arr[mid].to_u64() < threshold {
+            l = mid + 1
+        } else {
+            r = mid
+        }
+    }
+    l
+}
+
+/// Binary search: first index `i` in `0..arr.len()` where `arr[i].to_u64() > threshold`.
+priv fn balance_partition_le(arr: Vec<u32>, threshold: u64) -> u64 {
+    let l: u64 = 0
+    let r = arr.len()
+    while l < r {
+        let mid = l + (r - l) / 2
+        if arr[mid].to_u64() <= threshold {
+            l = mid + 1
+        } else {
+            r = mid
+        }
+    }
+    l
+}
+
+priv fn balance_fill_row(
+    sizes: BalanceLineSizes,
+    fit_ends: Vec<u32>,
+    prev: Vec<f64>,
+    nonzero_ends: Vec<u32>,
+    max_end: u64,
+    mut cur: Vec<f64>,
+    mut opts: Vec<u32>,
+    opts_base: u64,
+    start_lo: u64,
+    start_hi: u64,
+    col_lo: u64,
+    col_hi: u64,
+) {
+    if start_lo > start_hi {
+        return
+    }
+    let start = start_lo + (start_hi - start_lo) / 2
+
+    let first_col = balance_partition_lt(nonzero_ends, col_lo, col_hi, start)
+    let min_cost = BALANCE_INFEASIBLE
+    let min_col: Option<u64> = .None
+
+    for col in first_col..col_hi {
+        let end = nonzero_ends[col].to_u64()
+        let lc = balance_line_cost(sizes, start, end)
+        if lc == BALANCE_INFEASIBLE {
+            break
+        }
+        let cost = lc + prev[end + 1]
+        if cost <= min_cost {
+            min_cost = cost
+            min_col = .Some(col)
+        }
+    }
+
+    let min_end: Option<u64> = match min_col {
+        .Some(col) => .Some(nonzero_ends[col].to_u64())
+        .None => .None
+    }
+    let fe = fit_ends[start].to_u64()
+    let zero_end = if fe < max_end { fe } else { max_end }
+    if sizes.is_zero[zero_end + 1] {
+        let cost = balance_line_cost(sizes, start, zero_end) + prev[zero_end + 1]
+        let beats_tie: bool = match min_end {
+            .None => true
+            .Some(e) => e < zero_end
+        }
+        if cost < min_cost || (cost == min_cost && beats_tie) {
+            min_cost = cost
+            min_end = .Some(zero_end)
+        }
+    }
+
+    assert std.f64.is_finite(min_cost)
+    cur[start] = min_cost
+    opts[opts_base + start] = min_end.unwrap_or(start).to_u32()
+
+    if start > start_lo {
+        let left_col_hi = match min_col {
+            .Some(col) => col + 1
+            .None => col_hi
+        }
+        balance_fill_row(sizes, fit_ends, prev, nonzero_ends, max_end, mut cur, mut opts, opts_base, start_lo, start - 1, col_lo, left_col_hi)
+    }
+    if start < start_hi {
+        let right_col_lo = min_col.unwrap_or(first_col)
+        balance_fill_row(sizes, fit_ends, prev, nonzero_ends, max_end, mut cur, mut opts, opts_base, start + 1, start_hi, right_col_lo, col_hi)
+    }
+}
+
+/// Compute balanced line item counts for `flex-wrap: balance` (CSS Flexbox Level 2).
+pub fn flex_balanced_line_item_counts(
+    item_sizes: [f32],
+    line_limit: f32,
+    gap_between_items: f32,
+    min_line_count: u64,
+) -> Vec<u64> {
+    let item_count = item_sizes.len()
+    assert item_count > 0
+    let gap = balance_to_size(gap_between_items)
+    let limit = line_limit.to_f64()
+
+    let sums: Vec<f64> = Vec.with_capacity(item_count)
+    let is_zero: Vec<bool> = Vec.with_capacity(item_count)
+    let sum: f64 = 0.0
+    for i in 0..item_count {
+        let sz = balance_to_size(item_sizes[i])
+        sum += sz + gap
+        sums.push(sum)
+        is_zero.push(sz == 0.0)
+    }
+    let sizes = BalanceLineSizes { sums: move sums, is_zero: move is_zero, gap_between_items: gap, limit }
+
+    let suffix_greedy = balance_suffix_greedy_line_counts(sizes)
+    let clamped_min: u64 = if min_line_count < 1 {
+        1
+    } else if min_line_count > item_count {
+        item_count
+    } else {
+        min_line_count
+    }
+    let greedy0 = suffix_greedy[0].to_u64()
+    let line_count = if greedy0 > clamped_min { greedy0 } else { clamped_min }
+
+    let item_counts: Vec<u64> = Vec.with_capacity(line_count)
+    if line_count == item_count {
+        for _i in 0..item_count {
+            item_counts.push(1)
+        }
+        return item_counts
+    }
+
+    let fit_ends = balance_fit_ends(sizes)
+    let nonzero_ends: Vec<u32> = Vec.with_capacity(item_count - 1)
+    for end in 0..(item_count - 1) {
+        if !sizes.is_zero[end + 1] {
+            nonzero_ends.push(end.to_u32())
+        }
+    }
+
+    let prev: Vec<f64> = Vec.with_capacity(item_count)
+    let cur: Vec<f64> = Vec.with_capacity(item_count)
+    for start in 0..item_count {
+        prev.push(balance_line_cost(sizes, start, item_count - 1))
+        cur.push(BALANCE_INFEASIBLE)
+    }
+    let total_opts = (line_count - 1) * item_count
+    let opts: Vec<u32> = Vec.with_capacity(total_opts)
+    for _i in 0..total_opts {
+        opts.push(0)
+    }
+
+    for lines in 2..=line_count {
+        let max_end = item_count - lines
+        let first_start: u64 = 0
+        while first_start < max_end && suffix_greedy[first_start].to_u64() > lines {
+            cur[first_start] = BALANCE_INFEASIBLE
+            first_start += 1
+        }
+        let col_hi = balance_partition_le(nonzero_ends, max_end)
+        let opts_base = (lines - 2) * item_count
+        balance_fill_row(sizes, fit_ends, prev, nonzero_ends, max_end, mut cur, mut opts, opts_base, first_start, max_end, 0, col_hi)
+        std.mem.swap(mut prev, mut cur)
+    }
+
+    assert std.f64.is_finite(prev[0])
+    let start: u64 = 0
+    let lines = line_count
+    while lines >= 2 {
+        let end = opts[(lines - 2) * item_count + start].to_u64()
+        item_counts.push(end - start + 1)
+        start = end + 1
+        lines -= 1
+    }
+    item_counts.push(item_count - start)
+    item_counts
+}

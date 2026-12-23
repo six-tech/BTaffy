@@ -1,0 +1,1611 @@
+namespace taffy
+
+/// Error returned when parsing a CSS style value fails.
+@derive(Eq)
+pub struct CssParseError {
+    pub message: str
+}
+
+priv fn css_err(move msg: str) -> CssParseError {
+    CssParseError { message: move msg }
+}
+
+// ---------------------------------------------------------------------------
+// ASCII helpers (zero-allocation case-insensitive matching)
+// ---------------------------------------------------------------------------
+
+priv fn css_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+priv fn css_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn css_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn css_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn css_is_ident_start_byte(b: u8) -> bool {
+    css_is_alpha(b) || b == '_' || b >= 128
+}
+
+priv fn css_is_ident_continue_byte(b: u8) -> bool {
+    css_is_alpha(b) || css_is_digit(b) || b == '_' || b == '-' || b >= 128
+}
+
+/// Compare `s` against an already-lowercase ASCII literal `lower` ignoring ASCII case.
+priv fn css_eq_ci(s: str, lower: str) -> bool {
+    let n = s.len()
+    if n != lower.len() { return false }
+    for i in 0..n {
+        if css_ascii_lower(s.byte(i)) != lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Saturate an `i64` to `i16`.
+priv fn css_sat_i16(v: i64) -> i16 {
+    let lo: i64 = std.i16.MIN.to_i64()
+    let hi: i64 = std.i16.MAX.to_i64()
+    if v < lo {
+        std.i16.MIN
+    } else if v > hi {
+        std.i16.MAX
+    } else {
+        v.to_i16()
+    }
+}
+
+/// Saturate an `i64` to `u16`.
+priv fn css_sat_u16(v: i64) -> u16 {
+    let hi: i64 = std.u16.MAX.to_i64()
+    if v < 0 {
+        0
+    } else if v > hi {
+        std.u16.MAX
+    } else {
+        v.to_u16()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CSS Tokenizer
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv enum CssToken {
+    Ident(str)
+    Function(str)
+    QuotedString(str)
+    Number { value: f32, int_value: Option<i64> }
+    Percentage(f32)
+    Dimension { value: f32, unit: str }
+    Comma
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Plus
+    Minus
+    Star
+    Slash
+}
+
+priv fn starts_number(s: str, pos: u64) -> bool {
+    let n = s.len()
+    if pos >= n { return false }
+    let b = s.byte(pos)
+    if css_is_digit(b) { return true }
+    if b == '.' {
+        return pos + 1 < n && css_is_digit(s.byte(pos + 1))
+    }
+    if b == '+' || b == '-' {
+        if pos + 1 >= n { return false }
+        let b1 = s.byte(pos + 1)
+        if css_is_digit(b1) { return true }
+        if b1 == '.' {
+            return pos + 2 < n && css_is_digit(s.byte(pos + 2))
+        }
+    }
+    false
+}
+
+priv fn starts_ident(s: str, pos: u64) -> bool {
+    let n = s.len()
+    if pos >= n { return false }
+    let b = s.byte(pos)
+    if css_is_ident_start_byte(b) { return true }
+    if b == '-' {
+        if pos + 1 >= n { return false }
+        let b1 = s.byte(pos + 1)
+        return css_is_ident_start_byte(b1) || b1 == '-'
+    }
+    false
+}
+
+priv fn scan_ident_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && css_is_ident_continue_byte(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn parse_i64_saturating(s: str) -> i64 fails { CssParseError } {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Overflow { .. } => {
+            if !s.is_empty() && s.byte(0) == '-' { std.i64.MIN } else { std.i64.MAX }
+        }
+        std.Malformed { .. } => { fail css_err("invalid integer") }
+    }
+}
+
+priv fn parse_f32_str(s: str) -> f32 fails { CssParseError } {
+    try {
+        std.num.parse_f32(s)?
+    } catch {
+        std.Malformed { .. } => { fail css_err("invalid float") }
+    }
+}
+
+priv fn tokenize_css(s: str) -> Vec<CssToken> fails { CssParseError } {
+    let tokens: Vec<CssToken> = []
+    let n = s.len()
+    let i: u64 = 0
+
+    while i < n {
+        let b = s.byte(i)
+        if css_is_ws(b) {
+            i += 1
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            // Skip CSS comment
+            i += 2
+            let closed = false
+            while i + 1 < n {
+                if s.byte(i) == '*' && s.byte(i + 1) == '/' {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { fail css_err("unterminated CSS comment") }
+        } else if b == ',' {
+            tokens.push(.Comma)
+            i += 1
+        } else if b == '(' {
+            tokens.push(.LParen)
+            i += 1
+        } else if b == ')' {
+            tokens.push(.RParen)
+            i += 1
+        } else if b == '[' {
+            tokens.push(.LBracket)
+            i += 1
+        } else if b == ']' {
+            tokens.push(.RBracket)
+            i += 1
+        } else if b == '*' {
+            tokens.push(.Star)
+            i += 1
+        } else if b == '/' {
+            tokens.push(.Slash)
+            i += 1
+        } else if b == '"' || b == '\'' {
+            let quote = b
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = s.byte(i)
+                if c == quote {
+                    i += 1
+                    closed = true
+                    break
+                }
+                if c == '\\' && i + 1 < n {
+                    i += 1
+                    buf.push_byte(s.byte(i))
+                    i += 1
+                } else {
+                    buf.push_byte(c)
+                    i += 1
+                }
+            }
+            if !closed { fail css_err("unterminated quoted string") }
+            let text = try { buf.to_str()? } catch { std.Malformed { .. } => { fail css_err("invalid utf8 in string") } }
+            tokens.push(.QuotedString(move text))
+        } else if starts_number(s, i) {
+            let start = i
+            let is_int = true
+            if s.byte(i) == '+' || s.byte(i) == '-' {
+                i += 1
+            }
+            while i < n && css_is_digit(s.byte(i)) {
+                i += 1
+            }
+            if i + 1 < n && s.byte(i) == '.' && css_is_digit(s.byte(i + 1)) {
+                is_int = false
+                i += 1
+                while i < n && css_is_digit(s.byte(i)) {
+                    i += 1
+                }
+            }
+            if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+                let e_pos = i + 1
+                if e_pos < n && (s.byte(e_pos) == '+' || s.byte(e_pos) == '-') {
+                    e_pos += 1
+                }
+                if e_pos < n && css_is_digit(s.byte(e_pos)) {
+                    is_int = false
+                    i = e_pos
+                    while i < n && css_is_digit(s.byte(i)) {
+                        i += 1
+                    }
+                }
+            }
+            let num_slice: view str = s[start..i]
+            let val = parse_f32_str(num_slice)?
+            if i < n && s.byte(i) == '%' {
+                i += 1
+                tokens.push(.Percentage(val / 100.0))
+            } else if starts_ident(s, i) {
+                let u_start = i
+                i = scan_ident_end(s, i)
+                let unit: str = s[u_start..i].clone()
+                tokens.push(.Dimension { value: val, unit: move unit })
+            } else {
+                let int_val: Option<i64> = if is_int {
+                    .Some(parse_i64_saturating(num_slice)?)
+                } else {
+                    .None
+                }
+                tokens.push(.Number { value: val, int_value: int_val })
+            }
+        } else if starts_ident(s, i) {
+            let start = i
+            i = scan_ident_end(s, i)
+            let name: str = s[start..i].clone()
+            if i < n && s.byte(i) == '(' {
+                i += 1
+                tokens.push(.Function(move name))
+            } else {
+                tokens.push(.Ident(move name))
+            }
+        } else if b == '+' {
+            tokens.push(.Plus)
+            i += 1
+        } else if b == '-' {
+            tokens.push(.Minus)
+            i += 1
+        } else {
+            fail css_err("unexpected character in CSS value")
+        }
+    }
+
+    tokens
+}
+
+// ---------------------------------------------------------------------------
+// Token cursor helpers
+// ---------------------------------------------------------------------------
+
+priv struct CssCursor {
+    tokens: Vec<CssToken>
+    pos: u64
+}
+
+priv fn CssCursor.from_str(s: str) -> CssCursor fails { CssParseError } {
+    let tokens = tokenize_css(s)?
+    CssCursor { tokens: move tokens, pos: 0 }
+}
+
+priv fn CssCursor.is_exhausted(c: CssCursor) -> bool {
+    c.pos >= c.tokens.len()
+}
+
+priv fn CssCursor.expect_exhausted(c: CssCursor) fails { CssParseError } {
+    if c.pos < c.tokens.len() {
+        fail css_err("unexpected trailing CSS tokens")
+    }
+}
+
+priv fn CssCursor.next_ident(mut c: CssCursor) -> str fails { CssParseError } {
+    if c.pos >= c.tokens.len() { fail css_err("unexpected end of CSS input") }
+    let idx = c.pos
+    match c.tokens[idx] {
+        .Ident(s) => {
+            c.pos += 1
+            s.clone()
+        }
+        _ => { fail css_err("expected CSS identifier") }
+    }
+}
+
+priv fn CssCursor.expect_comma(mut c: CssCursor) fails { CssParseError } {
+    if c.pos >= c.tokens.len() { fail css_err("expected ','") }
+    if c.tokens[c.pos] is .Comma {
+        c.pos += 1
+    } else {
+        fail css_err("expected ','")
+    }
+}
+
+priv fn CssCursor.expect_rparen(mut c: CssCursor) fails { CssParseError } {
+    if c.pos >= c.tokens.len() { fail css_err("expected ')'") }
+    if c.tokens[c.pos] is .RParen {
+        c.pos += 1
+    } else {
+        fail css_err("expected ')'")
+    }
+}
+
+priv fn CssCursor.expect_rbracket(mut c: CssCursor) fails { CssParseError } {
+    if c.pos >= c.tokens.len() { fail css_err("expected ']'") }
+    if c.tokens[c.pos] is .RBracket {
+        c.pos += 1
+    } else {
+        fail css_err("expected ']'")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar parsers (f32, u16, bool, aspect-ratio)
+// ---------------------------------------------------------------------------
+
+/// Parse a CSS floating-point number (e.g. `flex-grow`, `flex-shrink`, `scrollbar-width`).
+pub fn parse_f32(s: str) -> f32 fails { CssParseError } {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { fail css_err("empty float") }
+    parse_f32_str(trimmed)?
+}
+
+/// Parse a CSS non-negative `u16` integer (e.g. `flex-line-count`).
+pub fn parse_u16(s: str) -> u16 fails { CssParseError } {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { fail css_err("empty u16") }
+    try {
+        std.num.parse_u16(trimmed)?
+    } catch {
+        std.Malformed { .. } => { fail css_err("invalid u16") }
+        std.Overflow { .. } => { fail css_err("u16 overflow") }
+    }
+}
+
+/// Parse a boolean attribute (`"true"` or `"false"`, case-insensitive).
+pub fn parse_bool(s: str) -> bool fails { CssParseError } {
+    let trimmed = s.trim()
+    if css_eq_ci(trimmed, "true") {
+        true
+    } else if css_eq_ci(trimmed, "false") {
+        false
+    } else {
+        fail css_err("expected true or false")
+    }
+}
+
+/// Parse a CSS `aspect-ratio` value: either a single positive float (`"2"`, `"0.5"`)
+/// or a ratio (`"16 / 9"`).
+pub fn parse_aspect_ratio(s: str) -> f32 fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    if c.is_exhausted() { fail css_err("empty aspect-ratio") }
+    let first: f32 = match c.tokens[c.pos] {
+        .Number { value, .. } => {
+            c.pos += 1
+            value
+        }
+        _ => { fail css_err("expected number in aspect-ratio") }
+    }
+    if first <= 0.0 || f32_is_nan(first) { fail css_err("aspect-ratio must be positive") }
+    if c.is_exhausted() {
+        return first
+    }
+    if !(c.tokens[c.pos] is .Slash) {
+        fail css_err("expected '/' in aspect-ratio")
+    }
+    c.pos += 1
+    if c.is_exhausted() { fail css_err("expected denominator in aspect-ratio") }
+    let second: f32 = match c.tokens[c.pos] {
+        .Number { value, .. } => {
+            c.pos += 1
+            value
+        }
+        _ => { fail css_err("expected denominator number in aspect-ratio") }
+    }
+    if second <= 0.0 || f32_is_nan(second) { fail css_err("aspect-ratio denominator must be positive") }
+    c.expect_exhausted()?
+    first / second
+}
+
+// ---------------------------------------------------------------------------
+// Keyword enum parsers
+// ---------------------------------------------------------------------------
+
+/// Parse `Display` (`none`, `flex`, `grid`, `grid-lanes`, `block`, `flow-root`).
+pub fn parse_display(s: str) -> Display fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "none") {
+        .None
+    } else if css_eq_ci(ident, "flex") {
+        .Flex
+    } else if css_eq_ci(ident, "grid") {
+        .Grid
+    } else if css_eq_ci(ident, "grid-lanes") {
+        .GridLanes
+    } else if css_eq_ci(ident, "block") {
+        .Block
+    } else if css_eq_ci(ident, "flow-root") {
+        .FlowRoot
+    } else {
+        fail css_err("invalid display keyword")
+    }
+}
+
+/// Parse `Direction` (`ltr`, `rtl`).
+pub fn parse_direction(s: str) -> Direction fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "ltr") {
+        .Ltr
+    } else if css_eq_ci(ident, "rtl") {
+        .Rtl
+    } else {
+        fail css_err("invalid direction keyword")
+    }
+}
+
+/// Parse `WritingMode` (`horizontal-tb`, `vertical-rl`, `vertical-lr`).
+pub fn parse_writing_mode(s: str) -> WritingMode fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "horizontal-tb") {
+        .HorizontalTb
+    } else if css_eq_ci(ident, "vertical-rl") {
+        .VerticalRl
+    } else if css_eq_ci(ident, "vertical-lr") {
+        .VerticalLr
+    } else {
+        fail css_err("invalid writing-mode keyword")
+    }
+}
+
+/// Parse `BoxSizing` (`border-box`, `content-box`).
+pub fn parse_box_sizing(s: str) -> BoxSizing fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "border-box") {
+        .BorderBox
+    } else if css_eq_ci(ident, "content-box") {
+        .ContentBox
+    } else {
+        fail css_err("invalid box-sizing keyword")
+    }
+}
+
+/// Parse `Overflow` (`visible`, `hidden`, `clip`, `scroll`).
+pub fn parse_overflow(s: str) -> Overflow fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "visible") {
+        .Visible
+    } else if css_eq_ci(ident, "hidden") {
+        .Hidden
+    } else if css_eq_ci(ident, "clip") {
+        .Clip
+    } else if css_eq_ci(ident, "scroll") {
+        .Scroll
+    } else {
+        fail css_err("invalid overflow keyword")
+    }
+}
+
+/// Parse `Position` (`static`, `relative`, `absolute`, `fixed`, `sticky`).
+pub fn parse_position(s: str) -> Position fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "static") {
+        .Static
+    } else if css_eq_ci(ident, "relative") {
+        .Relative
+    } else if css_eq_ci(ident, "absolute") {
+        .Absolute
+    } else if css_eq_ci(ident, "fixed") {
+        .Fixed
+    } else if css_eq_ci(ident, "sticky") {
+        .Sticky
+    } else {
+        fail css_err("invalid position keyword")
+    }
+}
+
+/// Parse `Float` (`left`, `right`, `none`).
+pub fn parse_float(s: str) -> Float fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "left") {
+        .Left
+    } else if css_eq_ci(ident, "right") {
+        .Right
+    } else if css_eq_ci(ident, "none") {
+        .None
+    } else {
+        fail css_err("invalid float keyword")
+    }
+}
+
+/// Parse `Clear` (`left`, `right`, `both`, `none`).
+pub fn parse_clear(s: str) -> Clear fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "left") {
+        .Left
+    } else if css_eq_ci(ident, "right") {
+        .Right
+    } else if css_eq_ci(ident, "both") {
+        .Both
+    } else if css_eq_ci(ident, "none") {
+        .None
+    } else {
+        fail css_err("invalid clear keyword")
+    }
+}
+
+/// Parse `TextAlign` (`auto`, `-webkit-left`, `-webkit-right`, `-webkit-center`).
+pub fn parse_text_align(s: str) -> TextAlign fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "auto") {
+        .Auto
+    } else if css_eq_ci(ident, "-webkit-left") {
+        .LegacyLeft
+    } else if css_eq_ci(ident, "-webkit-right") {
+        .LegacyRight
+    } else if css_eq_ci(ident, "-webkit-center") {
+        .LegacyCenter
+    } else {
+        fail css_err("invalid text-align keyword")
+    }
+}
+
+/// Parse `FlexDirection` (`row`, `column`, `row-reverse`, `column-reverse`).
+pub fn parse_flex_direction(s: str) -> FlexDirection fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "row") {
+        .Row
+    } else if css_eq_ci(ident, "column") {
+        .Column
+    } else if css_eq_ci(ident, "row-reverse") {
+        .RowReverse
+    } else if css_eq_ci(ident, "column-reverse") {
+        .ColumnReverse
+    } else {
+        fail css_err("invalid flex-direction keyword")
+    }
+}
+
+/// Parse `FlexWrap` (`nowrap`, `wrap`, `wrap-reverse`, `balance`, `wrap balance`, `wrap-reverse balance`, etc.).
+pub fn parse_flex_wrap(s: str) -> FlexWrap fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let wrap: Option<FlexWrap> = .None
+    let balance = false
+    let is_first = true
+
+    while !c.is_exhausted() {
+        let ident = c.next_ident()?
+        if css_eq_ci(ident, "nowrap") {
+            if !is_first || !c.is_exhausted() {
+                fail css_err("invalid nowrap combination in flex-wrap")
+            }
+            return .NoWrap
+        } else if css_eq_ci(ident, "wrap") {
+            if wrap.is_some() { fail css_err("duplicate wrap keyword") }
+            wrap = .Some(.Wrap)
+        } else if css_eq_ci(ident, "wrap-reverse") {
+            if wrap.is_some() { fail css_err("duplicate wrap keyword") }
+            wrap = .Some(.WrapReverse)
+        } else if css_eq_ci(ident, "balance") {
+            if balance { fail css_err("duplicate balance keyword") }
+            balance = true
+        } else {
+            fail css_err("invalid flex-wrap keyword")
+        }
+        is_first = false
+    }
+
+    if is_first { fail css_err("empty flex-wrap") }
+    if balance {
+        match wrap {
+            .Some(.WrapReverse) => .BalanceReverse
+            _ => .Balance
+        }
+    } else {
+        wrap.unwrap_or(.NoWrap)
+    }
+}
+
+/// Parse `Contain` (`none`, `content`, or non-duplicate combination of `layout`, `paint`, `style`).
+pub fn parse_contain(s: str) -> Contain fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    if c.is_exhausted() { fail css_err("empty contain") }
+    let flags = CONTAIN_NONE
+    let seen: u8 = 0
+    let style_bit: u8 = 64
+
+    while !c.is_exhausted() {
+        let ident = c.next_ident()?
+        if css_eq_ci(ident, "none") {
+            if seen != 0 || !c.is_exhausted() { fail css_err("none cannot combine in contain") }
+            return CONTAIN_NONE
+        } else if css_eq_ci(ident, "content") {
+            if seen != 0 || !c.is_exhausted() { fail css_err("content cannot combine in contain") }
+            return CONTAIN_CONTENT
+        } else if css_eq_ci(ident, "layout") {
+            if (seen & CONTAIN_LAYOUT.bits) != 0 { fail css_err("duplicate layout in contain") }
+            seen |= CONTAIN_LAYOUT.bits
+            flags = flags.union(CONTAIN_LAYOUT)
+        } else if css_eq_ci(ident, "paint") {
+            if (seen & CONTAIN_PAINT.bits) != 0 { fail css_err("duplicate paint in contain") }
+            seen |= CONTAIN_PAINT.bits
+            flags = flags.union(CONTAIN_PAINT)
+        } else if css_eq_ci(ident, "style") {
+            if (seen & style_bit) != 0 { fail css_err("duplicate style in contain") }
+            seen |= style_bit
+        } else {
+            fail css_err("invalid contain keyword")
+        }
+    }
+    flags
+}
+
+// ---------------------------------------------------------------------------
+// Alignment parsers (exact Taffy v0.17.0 safe/unsafe rules)
+// ---------------------------------------------------------------------------
+
+priv fn parse_align_items_pos_keyword(ident: str) -> AlignItemsKeyword fails { CssParseError } {
+    if css_eq_ci(ident, "start") {
+        .Start
+    } else if css_eq_ci(ident, "end") {
+        .End
+    } else if css_eq_ci(ident, "flex-start") {
+        .FlexStart
+    } else if css_eq_ci(ident, "flex-end") {
+        .FlexEnd
+    } else if css_eq_ci(ident, "self-start") {
+        .SelfStart
+    } else if css_eq_ci(ident, "self-end") {
+        .SelfEnd
+    } else if css_eq_ci(ident, "center") {
+        .Center
+    } else {
+        fail css_err("invalid overflow-position alignment keyword")
+    }
+}
+
+/// Parse `AlignItems` (including `safe`/`unsafe` overflow-position modifiers).
+/// Rejects `auto` (use `parse_align_self` for `align-self`/`justify-self`).
+pub fn parse_align_items(s: str) -> AlignItems fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let first = c.next_ident()?
+    let result: AlignItems = if css_eq_ci(first, "safe") {
+        let pos = c.next_ident()?
+        let kw = parse_align_items_pos_keyword(pos)?
+        AlignItems { keyword: kw, safety: .Safe }
+    } else if css_eq_ci(first, "unsafe") {
+        let pos = c.next_ident()?
+        let kw = parse_align_items_pos_keyword(pos)?
+        AlignItems { keyword: kw, safety: .Unsafe }
+    } else if css_eq_ci(first, "normal") {
+        ALIGN_ITEMS_NORMAL
+    } else if css_eq_ci(first, "start") {
+        ALIGN_ITEMS_START
+    } else if css_eq_ci(first, "end") {
+        ALIGN_ITEMS_END
+    } else if css_eq_ci(first, "flex-start") {
+        ALIGN_ITEMS_FLEX_START
+    } else if css_eq_ci(first, "flex-end") {
+        ALIGN_ITEMS_FLEX_END
+    } else if css_eq_ci(first, "self-start") {
+        ALIGN_ITEMS_SELF_START
+    } else if css_eq_ci(first, "self-end") {
+        ALIGN_ITEMS_SELF_END
+    } else if css_eq_ci(first, "center") {
+        ALIGN_ITEMS_CENTER
+    } else if css_eq_ci(first, "baseline") {
+        ALIGN_ITEMS_BASELINE
+    } else if css_eq_ci(first, "stretch") {
+        ALIGN_ITEMS_STRETCH
+    } else {
+        fail css_err("invalid align-items keyword")
+    }
+    c.expect_exhausted()?
+    result
+}
+
+/// Parse `align-self` / `justify-self`, mapping `"auto"` to `.None`.
+pub fn parse_align_self(s: str) -> Option<AlignItems> fails { CssParseError } {
+    let trimmed = s.trim()
+    if css_eq_ci(trimmed, "auto") {
+        return .None
+    }
+    .Some(parse_align_items(trimmed)?)
+}
+
+priv fn parse_align_content_pos_keyword(ident: str) -> AlignContentKeyword fails { CssParseError } {
+    if css_eq_ci(ident, "start") {
+        .Start
+    } else if css_eq_ci(ident, "end") {
+        .End
+    } else if css_eq_ci(ident, "flex-start") {
+        .FlexStart
+    } else if css_eq_ci(ident, "flex-end") {
+        .FlexEnd
+    } else if css_eq_ci(ident, "center") {
+        .Center
+    } else {
+        fail css_err("invalid overflow-position align-content keyword")
+    }
+}
+
+/// Parse `AlignContent` / `justify-content` (including `safe`/`unsafe` modifiers).
+pub fn parse_align_content(s: str) -> AlignContent fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let first = c.next_ident()?
+    let result: AlignContent = if css_eq_ci(first, "safe") {
+        let pos = c.next_ident()?
+        let kw = parse_align_content_pos_keyword(pos)?
+        AlignContent { keyword: kw, safety: .Safe }
+    } else if css_eq_ci(first, "unsafe") {
+        let pos = c.next_ident()?
+        let kw = parse_align_content_pos_keyword(pos)?
+        AlignContent { keyword: kw, safety: .Unsafe }
+    } else if css_eq_ci(first, "normal") {
+        ALIGN_CONTENT_NORMAL
+    } else if css_eq_ci(first, "start") {
+        ALIGN_CONTENT_START
+    } else if css_eq_ci(first, "end") {
+        ALIGN_CONTENT_END
+    } else if css_eq_ci(first, "flex-start") {
+        ALIGN_CONTENT_FLEX_START
+    } else if css_eq_ci(first, "flex-end") {
+        ALIGN_CONTENT_FLEX_END
+    } else if css_eq_ci(first, "center") {
+        ALIGN_CONTENT_CENTER
+    } else if css_eq_ci(first, "stretch") {
+        ALIGN_CONTENT_STRETCH
+    } else if css_eq_ci(first, "space-between") {
+        ALIGN_CONTENT_SPACE_BETWEEN
+    } else if css_eq_ci(first, "space-evenly") {
+        ALIGN_CONTENT_SPACE_EVENLY
+    } else if css_eq_ci(first, "space-around") {
+        ALIGN_CONTENT_SPACE_AROUND
+    } else {
+        fail css_err("invalid align-content keyword")
+    }
+    c.expect_exhausted()?
+    result
+}
+
+// ---------------------------------------------------------------------------
+// AvailableSpace parser
+// ---------------------------------------------------------------------------
+
+/// Parse `AvailableSpace` (`<non-negative number>`, `<non-negative dimension>`, `max-content`, `min-content`).
+pub fn parse_available_space(s: str) -> AvailableSpace fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    if c.is_exhausted() { fail css_err("empty available-space") }
+    let idx = c.pos
+    let res: AvailableSpace = match c.tokens[idx] {
+        .Number { value, .. } if value >= 0.0 => {
+            c.pos += 1
+            .Definite(value)
+        }
+        .Dimension { value, .. } if value >= 0.0 => {
+            c.pos += 1
+            .Definite(value)
+        }
+        .Ident(ident) => {
+            c.pos += 1
+            if css_eq_ci(ident, "max-content") {
+                .MaxContent
+            } else if css_eq_ci(ident, "min-content") {
+                .MinContent
+            } else {
+                fail css_err("invalid available-space keyword")
+            }
+        }
+        _ => { fail css_err("invalid available-space token") }
+    }
+    c.expect_exhausted()?
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Full calc() / min() / max() / clamp() parser into CalcPool
+// ---------------------------------------------------------------------------
+
+priv fn is_math_func_name(name: str) -> bool {
+    css_eq_ci(name, "calc") || css_eq_ci(name, "min") || css_eq_ci(name, "max") || css_eq_ci(name, "clamp")
+}
+
+priv fn parse_calc_sum(mut c: CssCursor, mut pool: CalcPool) -> u32 fails { CssParseError } {
+    let lhs = parse_calc_product(mut c, mut pool)?
+    while !c.is_exhausted() {
+        let idx = c.pos
+        match c.tokens[idx] {
+            .Plus => {
+                c.pos += 1
+                let rhs = parse_calc_product(mut c, mut pool)?
+                lhs = pool.push_op(.Add { lhs, rhs })
+            }
+            .Minus => {
+                c.pos += 1
+                let rhs = parse_calc_product(mut c, mut pool)?
+                lhs = pool.push_op(.Sub { lhs, rhs })
+            }
+            _ => { break }
+        }
+    }
+    lhs
+}
+
+priv fn parse_calc_product(mut c: CssCursor, mut pool: CalcPool) -> u32 fails { CssParseError } {
+    let lhs = parse_calc_unary(mut c, mut pool)?
+    while !c.is_exhausted() {
+        let idx = c.pos
+        match c.tokens[idx] {
+            .Star => {
+                c.pos += 1
+                let rhs = parse_calc_unary(mut c, mut pool)?
+                lhs = pool.push_op(.Mul { lhs, rhs })
+            }
+            .Slash => {
+                c.pos += 1
+                let rhs = parse_calc_unary(mut c, mut pool)?
+                lhs = pool.push_op(.Div { lhs, rhs })
+            }
+            _ => { break }
+        }
+    }
+    lhs
+}
+
+priv fn parse_calc_unary(mut c: CssCursor, mut pool: CalcPool) -> u32 fails { CssParseError } {
+    if c.is_exhausted() { fail css_err("unexpected end of calc expression") }
+    let idx = c.pos
+    match c.tokens[idx] {
+        .Plus => {
+            c.pos += 1
+            parse_calc_unary(mut c, mut pool)?
+        }
+        .Minus => {
+            c.pos += 1
+            let inner = parse_calc_unary(mut c, mut pool)?
+            pool.push_op(.Neg(inner))
+        }
+        _ => parse_calc_primary(mut c, mut pool)?
+    }
+}
+
+priv fn parse_calc_primary(mut c: CssCursor, mut pool: CalcPool) -> u32 fails { CssParseError } {
+    if c.is_exhausted() { fail css_err("expected value in calc expression") }
+    let idx = c.pos
+    match c.tokens[idx] {
+        .Dimension { value, unit } => {
+            if !css_eq_ci(unit, "px") { fail css_err("unsupported unit in calc") }
+            c.pos += 1
+            pool.push_op(.Px(value))
+        }
+        .Percentage(pct) => {
+            c.pos += 1
+            pool.push_op(.Percent(pct))
+        }
+        .Number { value, .. } => {
+            c.pos += 1
+            pool.push_op(.Number(value))
+        }
+        .LParen => {
+            c.pos += 1
+            let inner = parse_calc_sum(mut c, mut pool)?
+            c.expect_rparen()?
+            inner
+        }
+        .Function(name) => {
+            let fn_name = name.clone()
+            c.pos += 1
+            parse_math_func_body(fn_name, mut c, mut pool)?
+        }
+        _ => { fail css_err("unexpected token in calc expression") }
+    }
+}
+
+priv fn parse_math_func_body(name: str, mut c: CssCursor, mut pool: CalcPool) -> u32 fails { CssParseError } {
+    if css_eq_ci(name, "calc") {
+        let inner = parse_calc_sum(mut c, mut pool)?
+        c.expect_rparen()?
+        inner
+    } else if css_eq_ci(name, "min") {
+        let acc = parse_calc_sum(mut c, mut pool)?
+        while !c.is_exhausted() && c.tokens[c.pos] is .Comma {
+            c.pos += 1
+            let next_arg = parse_calc_sum(mut c, mut pool)?
+            acc = pool.push_op(.Min { lhs: acc, rhs: next_arg })
+        }
+        c.expect_rparen()?
+        acc
+    } else if css_eq_ci(name, "max") {
+        let acc = parse_calc_sum(mut c, mut pool)?
+        while !c.is_exhausted() && c.tokens[c.pos] is .Comma {
+            c.pos += 1
+            let next_arg = parse_calc_sum(mut c, mut pool)?
+            acc = pool.push_op(.Max { lhs: acc, rhs: next_arg })
+        }
+        c.expect_rparen()?
+        acc
+    } else if css_eq_ci(name, "clamp") {
+        let lo = parse_calc_sum(mut c, mut pool)?
+        c.expect_comma()?
+        let val = parse_calc_sum(mut c, mut pool)?
+        c.expect_comma()?
+        let hi = parse_calc_sum(mut c, mut pool)?
+        c.expect_rparen()?
+        pool.push_op(.Clamp { lo, val, hi })
+    } else {
+        fail css_err("unsupported CSS math function")
+    }
+}
+
+/// Parse a CSS math expression (`calc(...)`, `min(...)`, `max(...)`, `clamp(...)`) into `pool`.
+pub fn parse_calc(s: str, mut pool: CalcPool) -> CalcHandle fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    if c.is_exhausted() { fail css_err("empty calc") }
+    let idx = c.pos
+    let handle: CalcHandle = match c.tokens[idx] {
+        .Function(name) if is_math_func_name(name) => {
+            let fn_name = name.clone()
+            c.pos += 1
+            let node_idx = parse_math_func_body(fn_name, mut c, mut pool)?
+            CalcHandle.from_index(node_idx)
+        }
+        _ => { fail css_err("expected calc/min/max/clamp function") }
+    }
+    c.expect_exhausted()?
+    handle
+}
+
+// ---------------------------------------------------------------------------
+// LengthPercentage / LengthPercentageAuto / Dimension parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_lp_cursor(mut c: CssCursor, mut pool: CalcPool) -> LengthPercentage fails { CssParseError } {
+    if c.is_exhausted() { fail css_err("empty length-percentage") }
+    let idx = c.pos
+    match c.tokens[idx] {
+        .Percentage(unit_val) => {
+            c.pos += 1
+            LengthPercentage.percent(unit_val)
+        }
+        .Dimension { value, unit } if css_eq_ci(unit, "px") => {
+            c.pos += 1
+            LengthPercentage.length(value)
+        }
+        .Function(name) if is_math_func_name(name) => {
+            let fn_name = name.clone()
+            c.pos += 1
+            let node_idx = parse_math_func_body(fn_name, mut c, mut pool)?
+            LengthPercentage.calc(CalcHandle.from_index(node_idx))
+        }
+        _ => { fail css_err("expected px, %, or calc() in length-percentage") }
+    }
+}
+
+/// Parse `LengthPercentage` (`<px>`, `<%>`, `calc(...)`, `min(...)`, `max(...)`, `clamp(...)`).
+pub fn parse_length_percentage(s: str, mut pool: CalcPool) -> LengthPercentage fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let res = parse_lp_cursor(mut c, mut pool)?
+    c.expect_exhausted()?
+    res
+}
+
+/// Parse `LengthPercentage` without a `CalcPool` (rejects `calc()`).
+pub fn parse_length_percentage_no_calc(s: str) -> LengthPercentage fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    if c.is_exhausted() { fail css_err("empty length-percentage") }
+    let idx = c.pos
+    let res: LengthPercentage = match c.tokens[idx] {
+        .Percentage(unit_val) => {
+            c.pos += 1
+            LengthPercentage.percent(unit_val)
+        }
+        .Dimension { value, unit } if css_eq_ci(unit, "px") => {
+            c.pos += 1
+            LengthPercentage.length(value)
+        }
+        _ => { fail css_err("expected px or % in length-percentage") }
+    }
+    c.expect_exhausted()?
+    res
+}
+
+priv fn parse_lpa_cursor(mut c: CssCursor, mut pool: CalcPool) -> LengthPercentageAuto fails { CssParseError } {
+    if c.is_exhausted() { fail css_err("empty length-percentage-auto") }
+    let idx = c.pos
+    match c.tokens[idx] {
+        .Ident(ident) if css_eq_ci(ident, "auto") => {
+            c.pos += 1
+            LPA_AUTO
+        }
+        _ => {
+            let lp = parse_lp_cursor(mut c, mut pool)?
+            LengthPercentageAuto.from_lp(lp)
+        }
+    }
+}
+
+/// Parse `LengthPercentageAuto` (`auto`, `<px>`, `<%>`, `calc(...)`).
+pub fn parse_length_percentage_auto(s: str, mut pool: CalcPool) -> LengthPercentageAuto fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let res = parse_lpa_cursor(mut c, mut pool)?
+    c.expect_exhausted()?
+    res
+}
+
+/// Parse `Dimension` (`<px>`, `<%>`, `calc(...)`, `auto`, `min-content`, `max-content`,
+/// `fit-content`, `stretch`, `content`, `fit-content(<px|%|calc>)`).
+pub fn parse_dimension(s: str, mut pool: CalcPool) -> Dimension fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    if c.is_exhausted() { fail css_err("empty dimension") }
+    let idx = c.pos
+    let res: Dimension = match c.tokens[idx] {
+        .Percentage(unit_val) => {
+            c.pos += 1
+            Dimension.percent(unit_val)
+        }
+        .Dimension { value, unit } if css_eq_ci(unit, "px") => {
+            c.pos += 1
+            Dimension.length(value)
+        }
+        .Ident(ident) => {
+            c.pos += 1
+            if css_eq_ci(ident, "auto") {
+                DIM_AUTO
+            } else if css_eq_ci(ident, "min-content") {
+                DIM_MIN_CONTENT
+            } else if css_eq_ci(ident, "max-content") {
+                DIM_MAX_CONTENT
+            } else if css_eq_ci(ident, "fit-content") {
+                DIM_FIT_CONTENT
+            } else if css_eq_ci(ident, "stretch") {
+                DIM_STRETCH
+            } else if css_eq_ci(ident, "content") {
+                DIM_CONTENT
+            } else {
+                fail css_err("invalid dimension keyword")
+            }
+        }
+        .Function(name) if css_eq_ci(name, "fit-content") => {
+            c.pos += 1
+            let lp = parse_lp_cursor(mut c, mut pool)?
+            c.expect_rparen()?
+            Dimension.from_raw(CompactLength.fit_content(lp))
+        }
+        .Function(name) if is_math_func_name(name) => {
+            let fn_name = name.clone()
+            c.pos += 1
+            let node_idx = parse_math_func_body(fn_name, mut c, mut pool)?
+            Dimension.calc(CalcHandle.from_index(node_idx))
+        }
+        _ => { fail css_err("invalid dimension token") }
+    }
+    c.expect_exhausted()?
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Grid parsers
+// ---------------------------------------------------------------------------
+
+/// Parse `GridAutoFlow` (`row`, `column`, `dense`, `row dense`, `column dense`, etc.).
+pub fn parse_grid_auto_flow(s: str) -> GridAutoFlow fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    if c.is_exhausted() { fail css_err("empty grid-auto-flow") }
+    let axis: u8 = 0 // 0=none, 1=row, 2=column
+    let dense = false
+    let count: u8 = 0
+
+    while !c.is_exhausted() && count < 2 {
+        let ident = c.next_ident()?
+        if css_eq_ci(ident, "row") {
+            if axis != 0 { fail css_err("duplicate axis in grid-auto-flow") }
+            axis = 1
+        } else if css_eq_ci(ident, "column") {
+            if axis != 0 { fail css_err("duplicate axis in grid-auto-flow") }
+            axis = 2
+        } else if css_eq_ci(ident, "dense") {
+            if dense { fail css_err("duplicate dense in grid-auto-flow") }
+            dense = true
+        } else {
+            fail css_err("invalid grid-auto-flow keyword")
+        }
+        count += 1
+    }
+    c.expect_exhausted()?
+
+    if axis == 2 {
+        if dense { .ColumnDense } else { .Column }
+    } else if dense {
+        .RowDense
+    } else if axis == 1 {
+        .Row
+    } else {
+        fail css_err("invalid grid-auto-flow")
+    }
+}
+
+/// Parse `GridLanesDirection` (`normal`, `row`, `column`).
+pub fn parse_grid_lanes_direction(s: str) -> GridLanesDirection fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let ident = c.next_ident()?
+    c.expect_exhausted()?
+    if css_eq_ci(ident, "normal") {
+        .Normal
+    } else if css_eq_ci(ident, "row") {
+        .Row
+    } else if css_eq_ci(ident, "column") {
+        .Column
+    } else {
+        fail css_err("invalid grid-lanes-direction keyword")
+    }
+}
+
+/// Parse `FitTolerance` (`infinite` or `<length-percentage>`).
+pub fn parse_fit_tolerance(s: str, mut pool: CalcPool) -> FitTolerance fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    if c.is_exhausted() { fail css_err("empty fit-tolerance") }
+    if c.tokens[c.pos] is .Ident(ident) && css_eq_ci(ident, "infinite") {
+        c.pos += 1
+        c.expect_exhausted()?
+        return FitTolerance.infinite()
+    }
+    let lp = parse_lp_cursor(mut c, mut pool)?
+    c.expect_exhausted()?
+    FitTolerance.from_lp(lp)
+}
+
+/// Parse `GridPlacement` (`auto`, `<integer>`, `<ident>`, `<integer> <ident>`, `span <u16>`, `span <ident>`, `span <u16> <ident>`).
+/// Saturates out-of-range integers to `i16`/`u16` matching Taffy v0.17.0.
+pub fn parse_grid_placement(s: str) -> GridPlacement fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let span = false
+    let number: Option<i64> = .None
+    let ident: Option<str> = .None
+
+    while !c.is_exhausted() {
+        let idx = c.pos
+        match c.tokens[idx] {
+            .Ident(tok) => {
+                if css_eq_ci(tok, "auto") {
+                    if span || number.is_some() || ident.is_some() {
+                        fail css_err("auto cannot combine in grid placement")
+                    }
+                    c.pos += 1
+                    c.expect_exhausted()?
+                    return .Auto
+                } else if css_eq_ci(tok, "span") {
+                    if span { fail css_err("duplicate span in grid placement") }
+                    span = true
+                    c.pos += 1
+                } else {
+                    if ident.is_some() { fail css_err("duplicate ident in grid placement") }
+                    ident = .Some(tok.clone())
+                    c.pos += 1
+                }
+            }
+            .Number { int_value: .Some(v), .. } if v != 0 => {
+                if number.is_some() { fail css_err("duplicate number in grid placement") }
+                number = .Some(v)
+                c.pos += 1
+            }
+            _ => { fail css_err("invalid token in grid placement") }
+        }
+    }
+
+    if span {
+        match (number, move ident) {
+            (.None, .None) => .Span(0)
+            (.Some(n), .None) => .Span(css_sat_u16(n))
+            (.None, .Some(name)) => .NamedSpan { name: move name, count: 0 }
+            (.Some(n), .Some(name)) => .NamedSpan { name: move name, count: css_sat_u16(n) }
+        }
+    } else {
+        match (number, move ident) {
+            (.Some(n), .None) => .Line(GridLine.from_i16(css_sat_i16(n)))
+            (.Some(n), .Some(name)) => .NamedLine { name: move name, index: css_sat_i16(n) }
+            (.None, .Some(name)) => .NamedLine { name: move name, index: 0 }
+            (.None, .None) => { fail css_err("empty grid placement") }
+        }
+    }
+}
+
+priv fn parse_repetition_count_cursor(mut c: CssCursor) -> RepetitionCount fails { CssParseError } {
+    if c.is_exhausted() { fail css_err("expected repetition count") }
+    let idx = c.pos
+    match c.tokens[idx] {
+        .Number { int_value: .Some(v), .. } if v > 0 => {
+            c.pos += 1
+            .Count(css_sat_u16(v))
+        }
+        .Ident(ident) if css_eq_ci(ident, "auto-fit") => {
+            c.pos += 1
+            .AutoFit
+        }
+        .Ident(ident) if css_eq_ci(ident, "auto-fill") => {
+            c.pos += 1
+            .AutoFill
+        }
+        _ => { fail css_err("invalid repetition count") }
+    }
+}
+
+/// Parse `RepetitionCount` (`<positive integer>`, `auto-fit`, `auto-fill`).
+pub fn parse_repetition_count(s: str) -> RepetitionCount fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let res = parse_repetition_count_cursor(mut c)?
+    c.expect_exhausted()?
+    res
+}
+
+priv fn parse_min_track_cursor(mut c: CssCursor, mut pool: CalcPool) -> MinTrackSizingFunction fails { CssParseError } {
+    if c.is_exhausted() { fail css_err("expected min track sizing function") }
+    let idx = c.pos
+    match c.tokens[idx] {
+        .Percentage(unit_val) => {
+            c.pos += 1
+            MinTrackSizingFunction.percent(unit_val)
+        }
+        .Dimension { value, unit } if css_eq_ci(unit, "px") => {
+            c.pos += 1
+            MinTrackSizingFunction.length(value)
+        }
+        .Ident(ident) => {
+            c.pos += 1
+            if css_eq_ci(ident, "auto") {
+                MIN_TRACK_AUTO
+            } else if css_eq_ci(ident, "min-content") {
+                MIN_TRACK_MIN_CONTENT
+            } else if css_eq_ci(ident, "max-content") {
+                MIN_TRACK_MAX_CONTENT
+            } else {
+                fail css_err("invalid min track sizing keyword")
+            }
+        }
+        .Function(name) if is_math_func_name(name) => {
+            let fn_name = name.clone()
+            c.pos += 1
+            let node_idx = parse_math_func_body(fn_name, mut c, mut pool)?
+            MinTrackSizingFunction.calc(CalcHandle.from_index(node_idx))
+        }
+        _ => { fail css_err("invalid min track sizing function") }
+    }
+}
+
+/// Parse `MinTrackSizingFunction`.
+pub fn parse_min_track_sizing_function(s: str, mut pool: CalcPool) -> MinTrackSizingFunction fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let res = parse_min_track_cursor(mut c, mut pool)?
+    c.expect_exhausted()?
+    res
+}
+
+priv fn parse_max_track_cursor(mut c: CssCursor, mut pool: CalcPool) -> MaxTrackSizingFunction fails { CssParseError } {
+    if c.is_exhausted() { fail css_err("expected max track sizing function") }
+    let idx = c.pos
+    match c.tokens[idx] {
+        .Percentage(unit_val) => {
+            c.pos += 1
+            MaxTrackSizingFunction.percent(unit_val)
+        }
+        .Dimension { value, unit } if css_eq_ci(unit, "px") => {
+            c.pos += 1
+            MaxTrackSizingFunction.length(value)
+        }
+        .Dimension { value, unit } if css_eq_ci(unit, "fr") && f32_is_sign_positive(value) => {
+            c.pos += 1
+            MaxTrackSizingFunction.fr(value)
+        }
+        .Ident(ident) => {
+            c.pos += 1
+            if css_eq_ci(ident, "auto") {
+                MAX_TRACK_AUTO
+            } else if css_eq_ci(ident, "min-content") {
+                MAX_TRACK_MIN_CONTENT
+            } else if css_eq_ci(ident, "max-content") {
+                MAX_TRACK_MAX_CONTENT
+            } else {
+                fail css_err("invalid max track sizing keyword")
+            }
+        }
+        .Function(name) if css_eq_ci(name, "fit-content") => {
+            c.pos += 1
+            let lp = parse_lp_cursor(mut c, mut pool)?
+            c.expect_rparen()?
+            MaxTrackSizingFunction.fit_content(lp)
+        }
+        .Function(name) if is_math_func_name(name) => {
+            let fn_name = name.clone()
+            c.pos += 1
+            let node_idx = parse_math_func_body(fn_name, mut c, mut pool)?
+            MaxTrackSizingFunction.calc(CalcHandle.from_index(node_idx))
+        }
+        _ => { fail css_err("invalid max track sizing function") }
+    }
+}
+
+/// Parse `MaxTrackSizingFunction`.
+pub fn parse_max_track_sizing_function(s: str, mut pool: CalcPool) -> MaxTrackSizingFunction fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let res = parse_max_track_cursor(mut c, mut pool)?
+    c.expect_exhausted()?
+    res
+}
+
+priv fn parse_track_sizing_cursor(mut c: CssCursor, mut pool: CalcPool) -> TrackSizingFunction fails { CssParseError } {
+    if c.is_exhausted() { fail css_err("expected track sizing function") }
+    let idx = c.pos
+    if c.tokens[idx] is .Function(name) && css_eq_ci(name, "minmax") {
+        c.pos += 1
+        let min_fn = parse_min_track_cursor(mut c, mut pool)?
+        c.expect_comma()?
+        let max_fn = parse_max_track_cursor(mut c, mut pool)?
+        c.expect_rparen()?
+        return TrackSizingFunction { min: min_fn, max: max_fn }
+    }
+    let max_fn = parse_max_track_cursor(mut c, mut pool)?
+    TrackSizingFunction.from_max(max_fn)
+}
+
+/// Parse `TrackSizingFunction` (`minmax(min, max)` or single track sizing function).
+pub fn parse_track_sizing_function(s: str, mut pool: CalcPool) -> TrackSizingFunction fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let res = parse_track_sizing_cursor(mut c, mut pool)?
+    c.expect_exhausted()?
+    res
+}
+
+priv fn try_parse_line_names(mut c: CssCursor) -> Vec<str> fails { CssParseError } {
+    if c.is_exhausted() || !(c.tokens[c.pos] is .LBracket) {
+        return []
+    }
+    c.pos += 1
+    let names: Vec<str> = []
+    while !c.is_exhausted() && !(c.tokens[c.pos] is .RBracket) {
+        let name = c.next_ident()?
+        names.push(move name)
+    }
+    c.expect_rbracket()?
+    names
+}
+
+priv fn parse_repeat_tracks(mut c: CssCursor, mut pool: CalcPool) -> (Vec<TrackSizingFunction>, Vec<Vec<str>>) fails { CssParseError } {
+    let tracks: Vec<TrackSizingFunction> = []
+    let line_names: Vec<Vec<str>> = []
+    line_names.push(try_parse_line_names(mut c)?)
+
+    while !c.is_exhausted() && !(c.tokens[c.pos] is .RParen) {
+        let track = parse_track_sizing_cursor(mut c, mut pool)?
+        tracks.push(track)
+        line_names.push(try_parse_line_names(mut c)?)
+    }
+
+    if tracks.is_empty() { fail css_err("empty track list in repeat()") }
+    (tracks, line_names)
+}
+
+priv fn parse_template_component_cursor(mut c: CssCursor, mut pool: CalcPool) -> GridTemplateComponent fails { CssParseError } {
+    if c.is_exhausted() { fail css_err("expected grid template component") }
+    let idx = c.pos
+    if c.tokens[idx] is .Function(name) && css_eq_ci(name, "repeat") {
+        c.pos += 1
+        let count = parse_repetition_count_cursor(mut c)?
+        c.expect_comma()?
+        let (tracks, line_names) = parse_repeat_tracks(mut c, mut pool)?
+        c.expect_rparen()?
+        return .Repeat(GridTemplateRepetition {
+            count
+            tracks: move tracks
+            line_names: move line_names
+        })
+    }
+    let t = parse_track_sizing_cursor(mut c, mut pool)?
+    .Single(t)
+}
+
+/// Parse a single `GridTemplateComponent` (`repeat(...)` or `TrackSizingFunction`).
+pub fn parse_grid_template_component(s: str, mut pool: CalcPool) -> GridTemplateComponent fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let res = parse_template_component_cursor(mut c, mut pool)?
+    c.expect_exhausted()?
+    res
+}
+
+/// Parse `grid-template-rows` / `grid-template-columns` into `GridTemplateTracks` (components + positional line names).
+pub fn parse_grid_template_tracks(s: str, mut pool: CalcPool) -> GridTemplateTracks fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let tracks: Vec<GridTemplateComponent> = []
+    let line_names: Vec<Vec<str>> = []
+    line_names.push(try_parse_line_names(mut c)?)
+
+    while !c.is_exhausted() {
+        let comp = parse_template_component_cursor(mut c, mut pool)?
+        tracks.push(move comp)
+        line_names.push(try_parse_line_names(mut c)?)
+    }
+
+    if tracks.is_empty() { fail css_err("empty grid-template track list") }
+    GridTemplateTracks { tracks: move tracks, line_names: move line_names }
+}
+
+/// Parse `grid-auto-rows` / `grid-auto-columns` into `GridAutoTracks`.
+pub fn parse_grid_auto_tracks(s: str, mut pool: CalcPool) -> GridAutoTracks fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    let tracks: Vec<TrackSizingFunction> = []
+    while !c.is_exhausted() {
+        let t = parse_track_sizing_cursor(mut c, mut pool)?
+        tracks.push(t)
+    }
+    if tracks.is_empty() { fail css_err("empty grid-auto track list") }
+    GridAutoTracks { tracks: move tracks }
+}
+
+// ---------------------------------------------------------------------------
+// GridTemplateAreas parser (CSS Grid §7.3 rectangular validation)
+// ---------------------------------------------------------------------------
+
+priv fn is_all_dots(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if s.byte(i) != '.' { return false }
+    }
+    true
+}
+
+priv fn split_area_row(row: str) -> Vec<str> {
+    let cells: Vec<str> = []
+    let n = row.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && css_is_ws(row.byte(i)) {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !css_is_ws(row.byte(i)) {
+            i += 1
+        }
+        let cell: str = row[start..i].clone()
+        cells.push(move cell)
+    }
+    cells
+}
+
+/// Parse CSS `grid-template-areas` (`none` or quoted row strings like `"a a ." "b c ."`).
+/// Validates uniform column counts and rectangular named areas per CSS Grid §7.3.
+pub fn parse_grid_template_areas(s: str) -> GridTemplateAreas fails { CssParseError } {
+    let c = CssCursor.from_str(s)?
+    if c.is_exhausted() { fail css_err("empty grid-template-areas") }
+    if c.tokens[c.pos] is .Ident(ident) && css_eq_ci(ident, "none") {
+        c.pos += 1
+        c.expect_exhausted()?
+        return GridTemplateAreas.empty()
+    }
+
+    let grid: Vec<Vec<str>> = []
+    let col_count: u64 = 0
+    while !c.is_exhausted() {
+        let idx = c.pos
+        match c.tokens[idx] {
+            .QuotedString(row_str) => {
+                c.pos += 1
+                let cells = split_area_row(row_str)
+                if cells.is_empty() { fail css_err("empty row in grid-template-areas") }
+                if grid.is_empty() {
+                    col_count = cells.len()
+                } else if cells.len() != col_count {
+                    fail css_err("mismatched column count in grid-template-areas")
+                }
+                grid.push(move cells)
+            }
+            _ => { fail css_err("expected quoted row string in grid-template-areas") }
+        }
+    }
+
+    let row_count = grid.len()
+    let area_names: Vec<str> = []
+    let row_starts: Vec<u16> = []
+    let row_ends: Vec<u16> = []
+    let col_starts: Vec<u16> = []
+    let col_ends: Vec<u16> = []
+    let area_index: Map<str, u64> = Map.new()
+
+    // First pass: find bounding box (min/max row and col) for each named area
+    for r in 0..row_count {
+        for col in 0..col_count {
+            let cell = grid[r][col].clone()
+            if is_all_dots(cell) { continue }
+            let r1: u16 = (r + 1).to_u16()
+            let r2: u16 = (r + 2).to_u16()
+            let c1: u16 = (col + 1).to_u16()
+            let c2: u16 = (col + 2).to_u16()
+            match area_index.get_view(cell) {
+                .Some(idx_v) => {
+                    let ai: u64 = idx_v.to_owned()
+                    if r1 < row_starts[ai] { row_starts[ai] = r1 }
+                    if r2 > row_ends[ai] { row_ends[ai] = r2 }
+                    if c1 < col_starts[ai] { col_starts[ai] = c1 }
+                    if c2 > col_ends[ai] { col_ends[ai] = c2 }
+                }
+                .None => {
+                    let ai = area_names.len()
+                    area_index.insert(cell.clone(), ai)
+                    area_names.push(move cell)
+                    row_starts.push(r1)
+                    row_ends.push(r2)
+                    col_starts.push(c1)
+                    col_ends.push(c2)
+                }
+            }
+        }
+    }
+
+    // Second pass: verify every cell inside each area's bounding box belongs to that area
+    let areas: Vec<GridTemplateArea> = Vec.with_capacity(area_names.len())
+    for ai in 0..area_names.len() {
+        let rs = row_starts[ai]
+        let re = row_ends[ai]
+        let cs = col_starts[ai]
+        let ce = col_ends[ai]
+        let r0: u64 = (rs - 1).to_u64()
+        let r1: u64 = (re - 1).to_u64()
+        let c0: u64 = (cs - 1).to_u64()
+        let c1: u64 = (ce - 1).to_u64()
+        for r in r0..r1 {
+            for col in c0..c1 {
+                if grid[r][col] != area_names[ai] {
+                    fail css_err("non-rectangular area in grid-template-areas")
+                }
+            }
+        }
+        areas.push(GridTemplateArea {
+            name: area_names[ai].clone()
+            row_start: rs
+            row_end: re
+            column_start: cs
+            column_end: ce
+        })
+    }
+
+    GridTemplateAreas {
+        areas: move areas
+        row_count: row_count.to_u16()
+        column_count: col_count.to_u16()
+    }
+}

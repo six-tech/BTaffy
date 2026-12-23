@@ -1,0 +1,983 @@
+namespace taffy
+
+// ---------------------------------------------------------------------------
+// CSS Grid Layout Algorithm (exact port of grid/mod.rs)
+// ---------------------------------------------------------------------------
+
+/// The grid container's resolved box, size constraints, alignment styles, and available space.
+@derive(Eq)
+pub struct GridContainerConstants {
+    pub direction: Direction
+    pub contain: Contain
+    pub containing_block_claims: ContainingBlockClaims
+    pub padding: Rect<f32>
+    pub border: Rect<f32>
+    pub padding_border_size: Size<f32>
+    pub min_size: Size<Option<f32>>
+    pub max_size: Size<Option<f32>>
+    pub preferred_size: Size<Option<f32>>
+    pub scrollbar_gutter: Point<f32>
+    pub is_scroll_container: bool
+    pub content_box_inset: Rect<f32>
+    pub align_content: AlignContent
+    pub justify_content: AlignContent
+    pub align_items: AlignItems
+    pub justify_items: AlignItems
+    pub available_grid_space: Size<AvailableSpace>
+    pub outer_node_size: Size<Option<f32>>
+    pub inner_min_size: Size<Option<f32>>
+    pub inner_max_size: Size<Option<f32>>
+    pub inner_node_size: Size<Option<f32>>
+}
+
+/// Resolve the grid container's style against the layout inputs (shared by Grid and Grid Lanes).
+pub fn compute_container_constants<Ctx: std.Storable>(
+    tree: TaffyTree<Ctx>,
+    style: Style,
+    inputs: LayoutInput,
+) -> GridContainerConstants {
+    let known_dimensions = inputs.known_dimensions
+    let parent_size = inputs.parent_size
+    let available_space = inputs.available_space
+
+    let direction = style.direction
+    let contain = style.contain
+    let containing_block_claims = style.is_containing_block()
+
+    let aspect_ratio = style.aspect_ratio
+    let padding = rect_lp_resolve_or_zero_opt(style.padding, parent_size.width, { val, basis => tree.calc(val, basis) })
+    let border = rect_lp_resolve_or_zero_opt(style.border, parent_size.width, { val, basis => tree.calc(val, basis) })
+    let padding_border = padding.add(border)
+    let padding_border_size = padding_border.sum_axes()
+    let box_sizing_adjustment = if style.box_sizing is .ContentBox { padding_border_size } else { SIZE_ZERO }
+
+    let min_size = size_opt_maybe_add_f32(
+        size_lpa_maybe_resolve(style.min_size, parent_size, { val, basis => tree.calc(val, basis) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+    let max_size = size_opt_maybe_add_f32(
+        size_lpa_maybe_resolve(style.max_size, parent_size, { val, basis => tree.calc(val, basis) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+    let preferred_size: Size<Option<f32>> = if inputs.sizing_mode is .InherentSize {
+        size_opt_maybe_add_f32(
+            size_dim_maybe_resolve(style.size, parent_size, { val, basis => tree.calc(val, basis) })
+                .maybe_apply_aspect_ratio(aspect_ratio),
+            box_sizing_adjustment,
+        )
+    } else {
+        SIZE_NONE
+    }
+
+    let scrollbar_gutter = Point {
+        x: if style.overflow.y is .Scroll { style.scrollbar_width } else { 0.0 }
+        y: if style.overflow.x is .Scroll { style.scrollbar_width } else { 0.0 }
+    }
+    let is_scroll_container = style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container()
+
+    let content_box_inset = Rect {
+        left: padding_border.left + (if direction is .Rtl { scrollbar_gutter.x } else { 0.0 })
+        right: padding_border.right + (if direction is .Ltr { scrollbar_gutter.x } else { 0.0 })
+        top: padding_border.top
+        bottom: padding_border.bottom + scrollbar_gutter.y
+    }
+
+    let align_content = style.grid_align_content(.Block)
+    let justify_content = style.grid_align_content(.Inline)
+    let align_items = style.align_items
+    let justify_items = style.justify_items
+
+    let resolved_known_or_pref = known_dimensions.or(preferred_size)
+    let base_avail: Size<AvailableSpace> = Size {
+        width: match resolved_known_or_pref.width {
+            .Some(w) => .Definite(w)
+            .None => available_space.width
+        }
+        height: match resolved_known_or_pref.height {
+            .Some(h) => .Definite(h)
+            .None => available_space.height
+        }
+    }
+    let constrained_available_space = size_avail_maybe_max_f32(
+        size_avail_maybe_clamp(base_avail, min_size, max_size),
+        padding_border_size,
+    )
+
+    let available_grid_space = Size {
+        width: constrained_available_space.width.map_definite_value { s => s - content_box_inset.horizontal_axis_sum() }
+        height: constrained_available_space.height.map_definite_value { s => s - content_box_inset.vertical_axis_sum() }
+    }
+
+    let outer_node_size = size_opt_maybe_max_f32(
+        size_opt_maybe_clamp(resolved_known_or_pref, min_size, max_size),
+        padding_border_size,
+    )
+
+    let inset_sum = content_box_inset.sum_axes()
+    let inner_min_size = size_opt_maybe_sub_f32(min_size, inset_sum)
+    let inner_max_size = size_opt_maybe_sub_f32(max_size, inset_sum)
+    let inner_node_size = Size {
+        width: opt_maybe_sub_f32(outer_node_size.width, inset_sum.width)
+        height: opt_maybe_sub_f32(outer_node_size.height, inset_sum.height)
+    }
+
+    GridContainerConstants {
+        direction
+        contain
+        containing_block_claims
+        padding
+        border
+        padding_border_size
+        min_size
+        max_size
+        preferred_size
+        scrollbar_gutter
+        is_scroll_container
+        content_box_inset
+        align_content
+        justify_content
+        align_items
+        justify_items
+        available_grid_space
+        outer_node_size
+        inner_min_size
+        inner_max_size
+        inner_node_size
+    }
+}
+
+priv fn line_as_start_edge(tracks: [GridTrack], index: u64) -> f32 {
+    if index + 1 < tracks.len() { tracks[index + 1].offset } else { tracks[index].offset }
+}
+
+priv fn line_as_end_edge(tracks: [GridTrack], index: u64) -> f32 {
+    if index == 0 {
+        if tracks.len() > 1 { tracks[1].offset } else { tracks[0].offset }
+    } else {
+        tracks[index].offset
+    }
+}
+
+priv fn rtl_line_as_start_edge(tracks: [GridTrack], index: u64) -> f32 {
+    if tracks.len() > index + 1 {
+        tracks[index].offset
+    } else if index == 0 {
+        tracks[0].offset
+    } else {
+        tracks[index - 1].offset
+    }
+}
+
+priv fn rtl_line_as_end_edge(tracks: [GridTrack], index: u64) -> f32 {
+    if index == 0 { tracks[0].offset } else { tracks[index - 1].offset }
+}
+
+/// Resolve the static-position rectangle for an out-of-flow child of a positioned grid container.
+priv fn resolve_static_position_grid_area(
+    child_style: Style,
+    name_resolver: NamedLineResolver,
+    final_row_counts: TrackCounts,
+    final_col_counts: TrackCounts,
+    rows: [GridTrack],
+    columns: [GridTrack],
+    direction: Direction,
+    border: Rect<f32>,
+    scrollbar_gutter: Point<f32>,
+    container_border_box: Size<f32>,
+) -> Rect<f32> {
+    let resolved_cols = resolve_absolutely_positioned_grid_tracks(
+        line_non_named_into_origin_zero(
+            name_resolver.resolve_column_names(child_style.grid_column),
+            final_col_counts.explicit,
+        ),
+    )
+    let col_start_idx: Option<u64> = match resolved_cols.start {
+        .Some(l) => l.try_into_track_vec_index(final_col_counts)
+        .None => .None
+    }
+    let col_end_idx: Option<u64> = match resolved_cols.end {
+        .Some(l) => l.try_into_track_vec_index(final_col_counts)
+        .None => .None
+    }
+
+    let resolved_rows = resolve_absolutely_positioned_grid_tracks(
+        line_non_named_into_origin_zero(
+            name_resolver.resolve_row_names(child_style.grid_row),
+            final_row_counts.explicit,
+        ),
+    )
+    let row_start_idx: Option<u64> = match resolved_rows.start {
+        .Some(l) => l.try_into_track_vec_index(final_row_counts)
+        .None => .None
+    }
+    let row_end_idx: Option<u64> = match resolved_rows.end {
+        .Some(l) => l.try_into_track_vec_index(final_row_counts)
+        .None => .None
+    }
+
+    let (grid_area_left, grid_area_right) = if direction.is_rtl() {
+        let left = match col_end_idx {
+            .Some(idx) => rtl_line_as_end_edge(columns, idx)
+            .None => border.left + scrollbar_gutter.x
+        }
+        let right = match col_start_idx {
+            .Some(idx) => rtl_line_as_start_edge(columns, idx)
+            .None => container_border_box.width - border.right
+        }
+        (left, right)
+    } else {
+        let left = match col_start_idx {
+            .Some(idx) => line_as_start_edge(columns, idx)
+            .None => border.left
+        }
+        let right = match col_end_idx {
+            .Some(idx) => line_as_end_edge(columns, idx)
+            .None => container_border_box.width - border.right - scrollbar_gutter.x
+        }
+        (left, right)
+    }
+
+    let top = match row_start_idx {
+        .Some(idx) => line_as_start_edge(rows, idx)
+        .None => border.top
+    }
+    let bottom = match row_end_idx {
+        .Some(idx) => line_as_end_edge(rows, idx)
+        .None => container_border_box.height - border.bottom - scrollbar_gutter.y
+    }
+
+    Rect { top, bottom, left: grid_area_left, right: grid_area_right }
+}
+
+priv fn sum_track_base_sizes(tracks: [GridTrack]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..tracks.len() {
+        sum += tracks[i].base_size
+    }
+    sum
+}
+
+/// Compute CSS Grid layout for `node_id` and its direct children.
+pub fn compute_grid_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node_id: NodeId,
+    inputs: LayoutInput,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> LayoutOutput {
+    let known_dimensions = inputs.known_dimensions
+    let run_mode = inputs.run_mode
+
+    let constants = {
+        let style: view Style = tree.get_style(node_id)
+        compute_container_constants(tree, style, inputs)
+    }
+
+    let direction = constants.direction
+    let contain = constants.contain
+    let containing_block_claims = constants.containing_block_claims
+    let padding = constants.padding
+    let border = constants.border
+    let padding_border_size = constants.padding_border_size
+    let min_size = constants.min_size
+    let max_size = constants.max_size
+    let preferred_size = constants.preferred_size
+    let scrollbar_gutter = constants.scrollbar_gutter
+    let is_scroll_container = constants.is_scroll_container
+    let content_box_inset = constants.content_box_inset
+    let align_content = constants.align_content
+    let justify_content = constants.justify_content
+    let align_items = constants.align_items
+    let justify_items = constants.justify_items
+    let available_grid_space = constants.available_grid_space
+    let outer_node_size = constants.outer_node_size
+    let inner_min_size = constants.inner_min_size
+    let inner_max_size = constants.inner_max_size
+    let inner_node_size = constants.inner_node_size
+
+    // Short-circuit layout if container size is fully determined and RunMode == ComputeSize
+    if run_mode is .ComputeSize {
+        if outer_node_size.width is .Some(w) && outer_node_size.height is .Some(h) {
+            return LayoutOutput.from_outer_size(Size { width: w, height: h })
+        }
+        if inputs.axis is .Horizontal {
+            if outer_node_size.width is .Some(w) {
+                return LayoutOutput.from_outer_size(Size { width: w, height: 0.0 })
+            }
+        }
+    }
+
+    // 2. Resolve the explicit grid
+    let auto_fit_container_size = size_opt_maybe_sub_f32(
+        size_opt_maybe_max_f32(
+            size_opt_maybe_clamp(outer_node_size.or(max_size).or(min_size), min_size, max_size),
+            padding_border_size,
+        ),
+        content_box_inset.sum_axes(),
+    )
+
+    let outer_or_max = outer_node_size.or(max_size)
+    let auto_repeat_strategy_w: AutoRepeatStrategy = if outer_or_max.width.is_some() {
+        .MaxRepetitionsThatDoNotOverflow
+    } else {
+        .MinRepetitionsThatDoOverflow
+    }
+    let auto_repeat_strategy_h: AutoRepeatStrategy = if outer_or_max.height.is_some() {
+        .MaxRepetitionsThatDoNotOverflow
+    } else {
+        .MinRepetitionsThatDoOverflow
+    }
+
+    let (col_auto_repetition_count, grid_template_col_count, row_auto_repetition_count, grid_template_row_count, grid_auto_flow) = {
+        let style: view Style = tree.get_style(node_id)
+        let (cr, cc) = compute_explicit_grid_size_in_axis(
+            style,
+            auto_fit_container_size.width,
+            auto_repeat_strategy_w,
+            { val, basis => tree.calc(val, basis) },
+            .Horizontal,
+            .None,
+        )
+        let (rr, rc) = compute_explicit_grid_size_in_axis(
+            style,
+            auto_fit_container_size.height,
+            auto_repeat_strategy_h,
+            { val, basis => tree.calc(val, basis) },
+            .Vertical,
+            .None,
+        )
+        (cr, cc, rr, rc, style.grid_auto_flow)
+    }
+
+    let name_resolver = {
+        let style: view Style = tree.get_style(node_id)
+        NamedLineResolver.new(style, col_auto_repetition_count, row_auto_repetition_count)
+    }
+
+    let area_cols = name_resolver.area_column_count()
+    let area_rows = name_resolver.area_row_count()
+    let raw_exp_col = if grid_template_col_count > area_cols { grid_template_col_count } else { area_cols }
+    let raw_exp_row = if grid_template_row_count > area_rows { grid_template_row_count } else { area_rows }
+    let explicit_col_count = if raw_exp_col < MAX_GRID_TRACKS { raw_exp_col } else { MAX_GRID_TRACKS }
+    let explicit_row_count = if raw_exp_row < MAX_GRID_TRACKS { raw_exp_row } else { MAX_GRID_TRACKS }
+
+    name_resolver.set_explicit_column_count(explicit_col_count)
+    name_resolver.set_explicit_row_count(explicit_row_count)
+
+    let detailed_column_line_names = name_resolver.detailed_line_names(.Horizontal)
+    let detailed_row_line_names = name_resolver.detailed_line_names(.Vertical)
+
+    // 3. Create grid items in document order and resolve named lines
+    let child_count = tree.child_count(node_id)
+    let items: Vec<GridItem> = Vec.with_capacity(child_count)
+    let placements: Vec<InBothAbsAxis<Line<OriginZeroGridPlacement>>> = Vec.with_capacity(child_count)
+
+    for index in 0..child_count {
+        let child_node = tree.get_child_id(node_id, index)
+        let child_style: view Style = tree.get_style(child_node)
+        if (child_style.box_generation_mode() is .None) || child_style.position.is_out_of_flow() {
+            continue
+        }
+        placements.push(InBothAbsAxis {
+            horizontal: line_non_named_into_origin_zero(
+                name_resolver.resolve_column_names(child_style.grid_column),
+                explicit_col_count,
+            )
+            vertical: line_non_named_into_origin_zero(
+                name_resolver.resolve_row_names(child_style.grid_row),
+                explicit_row_count,
+            )
+        })
+        items.push(GridItem.new_with_style_and_order(
+            child_node,
+            child_style,
+            align_items,
+            justify_items,
+            index.to_u32(),
+        ))
+    }
+
+    // 4. Implicit Grid: Estimate Track Counts
+    let (est_col_counts, est_row_counts) = compute_grid_size_estimate(
+        explicit_col_count,
+        explicit_row_count,
+        placements.view_of(),
+    )
+
+    // 5. Grid Item Placement
+    let cell_occupancy_matrix = CellOccupancyMatrix.with_track_counts(est_col_counts, est_row_counts)
+    place_grid_items(mut cell_occupancy_matrix, mut items, placements.view_of(), grid_auto_flow)
+
+    let final_col_counts = cell_occupancy_matrix.track_counts(.Horizontal)
+    let final_row_counts = cell_occupancy_matrix.track_counts(.Vertical)
+
+    // 5b. Initialize Tracks
+    let columns: Vec<GridTrack> = []
+    let rows: Vec<GridTrack> = []
+    {
+        let style: view Style = tree.get_style(node_id)
+        initialize_grid_tracks(
+            mut columns,
+            final_col_counts,
+            style,
+            .Horizontal,
+            col_auto_repetition_count,
+            { column_index => cell_occupancy_matrix.column_is_occupied(column_index) },
+        )
+        initialize_grid_tracks(
+            mut rows,
+            final_row_counts,
+            style,
+            .Vertical,
+            row_auto_repetition_count,
+            { row_index => cell_occupancy_matrix.row_is_occupied(row_index) },
+        )
+    }
+
+    // 6. Track Sizing
+    resolve_item_track_indexes(mut items, final_col_counts, final_row_counts)
+    determine_if_item_crosses_flexible_or_intrinsic_tracks(mut items, columns.view_of(), rows.view_of())
+
+    let has_baseline_aligned_item = for i in 0..items.len() {
+        if items[i].participates_in_baseline_alignment() {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let item_count = items.len()
+
+    // Inline axis track sizing
+    track_sizing_algorithm(
+        mut tree,
+        .Inline,
+        inner_min_size.get(.Inline),
+        inner_max_size.get(.Inline),
+        justify_content,
+        align_content,
+        available_grid_space,
+        inner_node_size,
+        mut columns,
+        mut rows,
+        mut items,
+        item_count,
+        .DefiniteMax,
+        has_baseline_aligned_item,
+        measure,
+    )
+    let initial_column_sum = sum_track_base_sizes(columns.view_of())
+    if inner_node_size.width.is_none() {
+        inner_node_size.width = .Some(initial_column_sum)
+    }
+
+    if run_mode is .ComputeSize && inputs.axis is .Horizontal {
+        let width = f32_max(
+            f32_maybe_clamp(initial_column_sum + content_box_inset.horizontal_axis_sum(), min_size.width, max_size.width),
+            padding_border_size.width,
+        )
+        return LayoutOutput.from_outer_size(Size { width, height: 0.0 })
+    }
+
+    for item in mut items {
+        item.grid_area_size_cache = .None
+    }
+
+    // Block axis track sizing
+    track_sizing_algorithm(
+        mut tree,
+        .Block,
+        inner_min_size.get(.Block),
+        inner_max_size.get(.Block),
+        align_content,
+        justify_content,
+        available_grid_space,
+        inner_node_size,
+        mut rows,
+        mut columns,
+        mut items,
+        item_count,
+        .BaseSize,
+        false,
+        measure,
+    )
+    let initial_row_sum = sum_track_base_sizes(rows.view_of())
+
+    // Compute container size
+    let resolved_style_size = known_dimensions.or(preferred_size)
+    let container_border_box = Size {
+        width: f32_max(
+            f32_maybe_clamp(
+                resolved_style_size.width ?? (initial_column_sum + content_box_inset.horizontal_axis_sum()),
+                min_size.width,
+                max_size.width,
+            ),
+            padding_border_size.width,
+        )
+        height: f32_max(
+            f32_maybe_clamp(
+                resolved_style_size.height ?? (initial_row_sum + content_box_inset.vertical_axis_sum()),
+                min_size.height,
+                max_size.height,
+            ),
+            padding_border_size.height,
+        )
+    }
+    let container_content_box = Size {
+        width: f32_max(0.0, container_border_box.width - content_box_inset.horizontal_axis_sum())
+        height: f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum())
+    }
+
+    if run_mode is .ComputeSize {
+        return LayoutOutput.from_outer_size(container_border_box)
+    }
+
+    inner_node_size = Size {
+        width: .Some(container_content_box.width)
+        height: .Some(container_content_box.height)
+    }
+
+    // Check whether column/row track sizing must be re-run
+    let has_percentage_column = for i in 0..columns.len() {
+        if columns[i].uses_percentage() {
+            break true
+        }
+    } else {
+        false
+    }
+    let has_percentage_row = for i in 0..rows.len() {
+        if rows[i].uses_percentage() {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let parent_width_indefinite = outer_node_size.width.is_none()
+    let rerun_column_sizing = parent_width_indefinite && has_percentage_column
+    let intrinsic_column_contribution_changed: bool = false
+
+    if !rerun_column_sizing {
+        for i in 0..items.len() {
+            if !items[i].crosses_intrinsic_column {
+                continue
+            }
+            let grid_area_size = items[i].grid_area_size(
+                .Inline,
+                columns.view_of(),
+                rows.view_of(),
+                inner_node_size,
+                .BaseSize,
+                tree,
+            )
+            let avail = grid_area_size.with(.Inline, .None)
+            let new_min_c = items[i].min_content_contribution(.Inline, mut tree, grid_area_size, avail, measure)
+            let changed = match items[i].min_content_contribution_cache.width {
+                .Some(prev) => prev != new_min_c
+                .None => true
+            }
+            items[i].grid_area_size_cache = .Some(grid_area_size)
+            items[i].min_content_contribution_cache.width = .Some(new_min_c)
+            items[i].max_content_contribution_cache.width = .None
+            items[i].minimum_contribution_cache.width = .None
+            if changed {
+                intrinsic_column_contribution_changed = true
+            }
+        }
+        rerun_column_sizing = intrinsic_column_contribution_changed
+    } else {
+        for item in mut items {
+            item.grid_area_size_cache = .None
+            item.min_content_contribution_cache.width = .None
+            item.max_content_contribution_cache.width = .None
+            item.minimum_contribution_cache.width = .None
+        }
+    }
+
+    let parent_height_indefinite = outer_node_size.height.is_none()
+    let rerun_row_sizing = parent_height_indefinite && has_percentage_row
+    let intrinsic_row_contribution_changed: bool = false
+
+    if rerun_row_sizing {
+        for item in mut items {
+            item.grid_area_size_cache = .None
+            item.min_content_contribution_cache.height = .None
+            item.max_content_contribution_cache.height = .None
+            item.minimum_contribution_cache.height = .None
+        }
+    }
+
+    if rerun_column_sizing {
+        track_sizing_algorithm(
+            mut tree,
+            .Inline,
+            inner_min_size.get(.Inline),
+            inner_max_size.get(.Inline),
+            justify_content,
+            align_content,
+            available_grid_space,
+            inner_node_size,
+            mut columns,
+            mut rows,
+            mut items,
+            item_count,
+            .BaseSize,
+            has_baseline_aligned_item,
+            measure,
+        )
+
+        if !rerun_row_sizing {
+            for i in 0..items.len() {
+                if !items[i].crosses_intrinsic_row {
+                    continue
+                }
+                let grid_area_size = items[i].grid_area_size(
+                    .Block,
+                    rows.view_of(),
+                    columns.view_of(),
+                    inner_node_size,
+                    .BaseSize,
+                    tree,
+                )
+                let avail = grid_area_size.with(.Block, .None)
+                let new_min_c = items[i].min_content_contribution(.Block, mut tree, grid_area_size, avail, measure)
+                let changed = match items[i].min_content_contribution_cache.height {
+                    .Some(prev) => prev != new_min_c
+                    .None => true
+                }
+                items[i].grid_area_size_cache = .Some(grid_area_size)
+                items[i].min_content_contribution_cache.height = .Some(new_min_c)
+                items[i].max_content_contribution_cache.height = .None
+                items[i].minimum_contribution_cache.height = .None
+                if changed {
+                    intrinsic_row_contribution_changed = true
+                }
+            }
+            rerun_row_sizing = intrinsic_row_contribution_changed
+        }
+    }
+
+    if rerun_row_sizing {
+        track_sizing_algorithm(
+            mut tree,
+            .Block,
+            inner_min_size.get(.Block),
+            inner_max_size.get(.Block),
+            align_content,
+            justify_content,
+            available_grid_space,
+            inner_node_size,
+            mut rows,
+            mut columns,
+            mut items,
+            item_count,
+            .BaseSize,
+            false,
+            measure,
+        )
+    }
+
+    if (intrinsic_column_contribution_changed && !has_percentage_column)
+        || (intrinsic_row_contribution_changed && !has_percentage_row)
+    {
+        let final_column_sum = sum_track_base_sizes(columns.view_of())
+        let final_row_sum = sum_track_base_sizes(rows.view_of())
+
+        if intrinsic_column_contribution_changed && !has_percentage_column {
+            container_border_box.width = f32_max(
+                f32_maybe_clamp(
+                    resolved_style_size.width ?? (final_column_sum + content_box_inset.horizontal_axis_sum()),
+                    min_size.width,
+                    max_size.width,
+                ),
+                padding_border_size.width,
+            )
+            container_content_box.width = f32_max(0.0, container_border_box.width - content_box_inset.horizontal_axis_sum())
+        }
+
+        if intrinsic_row_contribution_changed && !has_percentage_row {
+            container_border_box.height = f32_max(
+                f32_maybe_clamp(
+                    resolved_style_size.height ?? (final_row_sum + content_box_inset.vertical_axis_sum()),
+                    min_size.height,
+                    max_size.height,
+                ),
+                padding_border_size.height,
+            )
+            container_content_box.height = f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum())
+        }
+    }
+
+    // 8. Track Alignment
+    let inline_size_without_scrollbar = f32_max(container_border_box.width - padding_border_size.width, 0.0)
+    let inline_scrollbar_gutter_for_alignment = f32_min(scrollbar_gutter.x, inline_size_without_scrollbar)
+    align_tracks(
+        container_content_box.width,
+        Line {
+            start: padding.left + (if direction.is_rtl() { inline_scrollbar_gutter_for_alignment } else { 0.0 })
+            end: padding.right + (if direction.is_rtl() { 0.0 } else { inline_scrollbar_gutter_for_alignment })
+        },
+        Line { start: border.left, end: border.right },
+        mut columns,
+        justify_content,
+        direction.is_rtl(),
+    )
+    align_tracks(
+        container_content_box.height,
+        Line { start: padding.top, end: padding.bottom },
+        Line { start: border.top, end: border.bottom },
+        mut rows,
+        align_content,
+        false,
+    )
+
+    // 9. Size, Align, and Position Grid Items
+    let item_overflow_rect = RECT_ZERO
+    let oof_candidates = OofCandidates.new()
+    let container_alignment_styles = InBothAbsAxis { horizontal: justify_items, vertical: align_items }
+
+    let padding_box_inset = border.add(Rect {
+        left: if direction.is_rtl() { scrollbar_gutter.x } else { 0.0 }
+        right: if direction.is_rtl() { 0.0 } else { scrollbar_gutter.x }
+        top: 0.0
+        bottom: scrollbar_gutter.y
+    })
+    let overflow_container = ScrollableOverflowContainer {
+        parent_is_scroll_container: is_scroll_container
+        parent_size: Size {
+            width: container_border_box.width - padding_box_inset.horizontal_axis_sum()
+            height: 0.0
+        }
+        reversed: Point { x: direction.is_rtl(), y: false }
+        padding
+    }
+
+    // Position in-flow children
+    for index in 0..items.len() {
+        let row_s = items[index].row_indexes.start.to_u64()
+        let row_e = items[index].row_indexes.end.to_u64()
+        let col_s = items[index].column_indexes.start.to_u64()
+        let col_e = items[index].column_indexes.end.to_u64()
+        let grid_area = Rect {
+            top: rows[row_s + 1].offset
+            bottom: rows[row_e].offset
+            left: if direction.is_rtl() { columns[col_e - 1].offset } else { columns[col_s + 1].offset }
+            right: if direction.is_rtl() { columns[col_s].offset } else { columns[col_e].offset }
+        }
+        let cb_size: Size<Option<f32>> = Size {
+            width: .Some(grid_area.right - grid_area.left)
+            height: .Some(grid_area.bottom - grid_area.top)
+        }
+        let item_node = items[index].node
+        let item_shim = items[index].baseline_shim
+        let (overflow_contribution, y_pos, h, baseline) = align_and_position_item(
+            mut tree,
+            item_node,
+            index.to_u32(),
+            grid_area,
+            cb_size,
+            container_alignment_styles,
+            InBothAbsAxis { horizontal: false, vertical: false },
+            item_shim,
+            direction,
+            padding_box_inset,
+            overflow_container,
+            mut items[index].oof_candidates,
+            measure,
+        )
+        items[index].y_position = y_pos
+        items[index].height = h
+        items[index].baseline = baseline
+        item_overflow_rect = item_overflow_rect.union(overflow_contribution)
+    }
+
+    // Position hidden and out-of-flow children, merging bubbled OOF candidates in document order
+    let order: u32 = items.len().to_u32()
+    let in_flow_cursor: u64 = 0
+    for index in 0..child_count {
+        if in_flow_cursor < items.len() && items[in_flow_cursor].source_order.to_u64() == index {
+            oof_candidates.append(mut items[in_flow_cursor].oof_candidates)
+            in_flow_cursor += 1
+            continue
+        }
+
+        let child = tree.get_child_id(node_id, index)
+        let is_hidden = tree.get_style(child).box_generation_mode() is .None
+        if is_hidden {
+            tree.set_unrounded_layout(child, Layout.with_order(order))
+            let _ = tree.perform_child_layout(
+                child,
+                SIZE_NONE,
+                SIZE_NONE,
+                Size.max_content_avail(),
+                .InherentSize,
+                LINE_FALSE,
+                measure,
+            )
+            order += 1
+            continue
+        }
+
+        let is_oof = tree.get_style(child).position.is_out_of_flow()
+        if is_oof {
+            let child_style: view Style = tree.get_style(child)
+            let position = child_style.position
+            let item_direction = child_style.direction
+            let justify_self = (child_style.justify_self ?? justify_items)
+                .resolve_self_relative(item_direction, direction, true)
+            let align_self = (child_style.align_self ?? align_items)
+                .resolve_self_relative(item_direction, direction, false)
+
+            let area = if containing_block_claims.for_position(position) {
+                resolve_static_position_grid_area(
+                    child_style,
+                    name_resolver,
+                    final_row_counts,
+                    final_col_counts,
+                    rows.view_of(),
+                    columns.view_of(),
+                    direction,
+                    border,
+                    scrollbar_gutter,
+                    container_border_box,
+                )
+            } else {
+                Rect {
+                    left: border.left + padding.left + (if direction.is_rtl() { scrollbar_gutter.x } else { 0.0 })
+                    right: container_border_box.width
+                        - border.right
+                        - padding.right
+                        - (if direction.is_rtl() { 0.0 } else { scrollbar_gutter.x })
+                    top: border.top + padding.top
+                    bottom: container_border_box.height - border.bottom - padding.bottom - scrollbar_gutter.y
+                }
+            }
+
+            oof_candidates.push(OofCandidate {
+                node: child
+                order
+                position
+                static_position: Point {
+                    x: AxisStaticPosition.from_alignment(
+                        justify_self,
+                        Line { start: area.left, end: area.right },
+                        direction.is_rtl(),
+                    )
+                    y: AxisStaticPosition.from_alignment(
+                        align_self,
+                        Line { start: area.top, end: area.bottom },
+                        false,
+                    )
+                }
+            })
+            order += 1
+        }
+    }
+
+    let absolute_position_area = container_border_box.sub(padding_box_inset.sum_axes())
+    let absolute_position_offset = Point { x: padding_box_inset.left, y: padding_box_inset.top }
+
+    // Store DetailedGridInfo before out-of-flow positioning pass
+    let areas = name_resolver.populate_detailed_line_resolvers(
+        mut detailed_row_line_names,
+        mut detailed_column_line_names,
+    )
+    let detailed_items: Vec<DetailedGridItemsInfo> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        detailed_items.push(DetailedGridItemsInfo.from_grid_item(items[i]))
+    }
+    tree.set_detailed_grid_info(
+        node_id,
+        DetailedGridInfo {
+            rows: DetailedGridTracksInfo.from_grid_tracks_and_track_count(
+                final_row_counts,
+                rows.view_of(),
+                move detailed_row_line_names,
+            )
+            columns: DetailedGridTracksInfo.from_grid_tracks_and_track_count(
+                final_col_counts,
+                columns.view_of(),
+                move detailed_column_line_names,
+            )
+            items: move detailed_items
+            areas: move areas
+        },
+    )
+
+    let oof_positioning_area: Option<OofPositioningArea> = .Some(OofPositioningArea {
+        size: absolute_position_area
+        offset: absolute_position_offset
+    })
+
+    // Compute scrollable overflow rect (shared by empty and non-empty paths)
+    let client_width = f32_max(container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x, 0.0)
+    let overflow_rect = if is_scroll_container {
+        item_overflow_rect.union(Rect {
+            left: if direction.is_rtl() { f32_min(client_width - padding.left, 0.0) } else { 0.0 }
+            right: if direction.is_rtl() { client_width } else { padding.right }
+            top: 0.0
+            bottom: padding.bottom
+        })
+    } else {
+        item_overflow_rect.union(Rect {
+            left: 0.0
+            right: if direction.is_rtl() { client_width } else { 0.0 }
+            top: 0.0
+            bottom: 0.0
+        })
+    }
+    let scrollable_overflow_rect = finalize_scrollable_overflow(
+        overflow_rect,
+        container_border_box.sub(border.sum_axes()).sub(Size { width: scrollbar_gutter.x, height: scrollbar_gutter.y }),
+        Point { x: direction.is_rtl(), y: false },
+        is_scroll_container,
+    )
+
+    if items.is_empty() {
+        let out = LayoutOutput.from_sizes(container_border_box, scrollable_overflow_rect)
+        out.oof_candidates = move oof_candidates
+        out.oof_positioning_area = oof_positioning_area
+        return out
+    }
+
+    // Compute first baseline of grid container
+    let grid_container_baseline: Option<f32> = if contain.suppresses_baseline() {
+        .None
+    } else {
+        let first_row: u16 = items[0].row_indexes.start
+        for i in 1..items.len() {
+            if items[i].row_indexes.start < first_row {
+                first_row = items[i].row_indexes.start
+            }
+        }
+        let chosen_idx: u64 = 0
+        let found_first: bool = false
+        for i in 0..items.len() {
+            if items[i].row_indexes.start == first_row {
+                if !found_first {
+                    chosen_idx = i
+                    found_first = true
+                    if items[i].participates_in_baseline_alignment() {
+                        break
+                    }
+                } else if items[i].participates_in_baseline_alignment() {
+                    chosen_idx = i
+                    break
+                }
+            }
+        }
+        let item_y = items[chosen_idx].y_position
+        let item_b = items[chosen_idx].baseline ?? items[chosen_idx].height
+        .Some(item_y + item_b)
+    }
+
+    let out = LayoutOutput.from_sizes_and_baselines(
+        container_border_box,
+        scrollable_overflow_rect,
+        Baselines.from_first(grid_container_baseline),
+    )
+    out.oof_candidates = move oof_candidates
+    out.oof_positioning_area = oof_positioning_area
+    out
+}

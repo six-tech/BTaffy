@@ -1,0 +1,518 @@
+namespace taffy
+
+// ---------------------------------------------------------------------------
+// Alignment of tracks and final positioning of items (port of grid/alignment.rs)
+// ---------------------------------------------------------------------------
+
+/// Align grid tracks within the container according to `align-content` or `justify-content`.
+pub fn align_tracks(
+    grid_container_content_box_size: f32,
+    padding: Line<f32>,
+    border: Line<f32>,
+    mut tracks: Vec<GridTrack>,
+    track_alignment_style: AlignContent,
+    axis_is_reversed: bool,
+) {
+    let len = tracks.len()
+    let used_size: f32 = 0.0
+    for i in 0..len {
+        used_size += tracks[i].base_size
+    }
+    let free_space = grid_container_content_box_size - used_size
+    let origin = padding.start + border.start
+
+    // Count non-collapsed tracks (odd indices)
+    let num_tracks: u64 = 0
+    let idx: u64 = 1
+    while idx < len {
+        if !tracks[idx].is_collapsed {
+            num_tracks += 1
+        }
+        idx += 2
+    }
+
+    let gap: f32 = 0.0
+    let layout_is_reversed: bool = false
+    let base_alignment = apply_alignment_fallback(free_space, num_tracks, track_alignment_style)
+    let track_alignment = if axis_is_reversed { base_alignment.reversed() } else { base_alignment }
+
+    let empty_grid_offset: f32 = if num_tracks == 0 {
+        compute_alignment_offset(free_space, num_tracks, gap, track_alignment, layout_is_reversed, .First)
+    } else {
+        0.0
+    }
+
+    let total_offset = origin + empty_grid_offset
+    let seen_non_collapsed_track: bool = false
+
+    for step in 0..len {
+        let track_idx = if axis_is_reversed { len - 1 - step } else { step }
+        let is_gutter = (step % 2) == 0
+        let is_non_collapsed_track = !is_gutter && !tracks[track_idx].is_collapsed
+        let is_first = is_non_collapsed_track && !seen_non_collapsed_track
+
+        let offset: f32 = if is_non_collapsed_track {
+            let pos: AlignmentPosition = if is_first { .First } else { .Subsequent }
+            compute_alignment_offset(free_space, num_tracks, gap, track_alignment, layout_is_reversed, pos)
+        } else {
+            0.0
+        }
+
+        tracks[track_idx].offset = total_offset + offset
+        total_offset = total_offset + offset + tracks[track_idx].base_size
+        if is_non_collapsed_track {
+            seen_non_collapsed_track = true
+        }
+    }
+}
+
+/// Align and size a grid item along a single axis.
+pub fn align_item_within_area(
+    grid_area: Line<f32>,
+    alignment_style: AlignItems,
+    resolved_size: f32,
+    position: Position,
+    inset: Line<Option<f32>>,
+    margin: Line<Option<f32>>,
+    baseline_shim: f32,
+    direction: Direction,
+) -> (f32, Line<f32>) {
+    let non_auto_margin = Line {
+        start: (margin.start ?? 0.0) + baseline_shim
+        end: margin.end ?? 0.0
+    }
+    let grid_area_size = f32_max(grid_area.end - grid_area.start, 0.0)
+    let free_space = f32_max(grid_area_size - resolved_size - non_auto_margin.sum(), 0.0)
+
+    let auto_margin_count: u8 = (if margin.start.is_none() { 1 } else { 0 })
+        + (if margin.end.is_none() { 1 } else { 0 })
+    let auto_margin_size: f32 = if auto_margin_count > 0 { free_space / auto_margin_count.to_f32() } else { 0.0 }
+    let resolved_margin = Line {
+        start: (margin.start ?? auto_margin_size) + baseline_shim
+        end: margin.end ?? auto_margin_size
+    }
+
+    let overflows = resolved_size + non_auto_margin.sum() > grid_area_size
+    let alignment_keyword = resolve_self_alignment_safety(alignment_style, overflows)
+
+    let alignment_based_offset: f32 = match alignment_keyword {
+        .Start | .FlexStart | .Baseline | .Stretch => {
+            if direction.is_rtl() {
+                grid_area_size - resolved_size - resolved_margin.end
+            } else {
+                resolved_margin.start
+            }
+        }
+        .End | .FlexEnd => {
+            if direction.is_rtl() {
+                resolved_margin.start
+            } else {
+                grid_area_size - resolved_size - resolved_margin.end
+            }
+        }
+        .Center => (grid_area_size - resolved_size + resolved_margin.start - resolved_margin.end) / 2.0
+        .Normal | .SelfStart | .SelfEnd => {
+            assert false
+            0.0
+        }
+    }
+
+    let offset_within_area: f32 = if position.is_out_of_flow() {
+        match (inset.start, inset.end) {
+            (.Some(start), .Some(end)) => {
+                if direction.is_rtl() {
+                    grid_area_size - end - resolved_size - non_auto_margin.end
+                } else {
+                    start + non_auto_margin.start
+                }
+            }
+            (.Some(start), .None) => start + non_auto_margin.start
+            (.None, .Some(end)) => grid_area_size - end - resolved_size - non_auto_margin.end
+            (.None, .None) => alignment_based_offset
+        }
+    } else {
+        alignment_based_offset
+    }
+
+    (grid_area.start + offset_within_area, resolved_margin)
+}
+
+/// The offset applied to an item in a single axis by its `inset` if `position: relative`.
+priv fn grid_relative_offset(position: Position, inset: Line<Option<f32>>, direction: Direction) -> f32 {
+    if !(position is .Relative) {
+        return 0.0
+    }
+    let neg_end: Option<f32> = match inset.end {
+        .Some(pos) => .Some(-pos)
+        .None => .None
+    }
+    let rel: Option<f32> = if direction.is_rtl() {
+        opt_or(neg_end, inset.start)
+    } else {
+        opt_or(inset.start, neg_end)
+    }
+    rel ?? 0.0
+}
+
+/// Align and size a grid item into its final position.
+/// Returns `(overflow_contribution, y_without_relative_offset, height, baseline)`.
+pub fn align_and_position_item<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node: NodeId,
+    order: u32,
+    grid_area: Rect<f32>,
+    containing_block_size: Size<Option<f32>>,
+    container_alignment_styles: InBothAbsAxis<AlignItems>,
+    normal_as_start: InBothAbsAxis<bool>,
+    baseline_shim: f32,
+    direction: Direction,
+    padding_box_inset: Rect<f32>,
+    overflow_container: ScrollableOverflowContainer,
+    mut bubbled_candidates: OofCandidates,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> (Rect<f32>, f32, f32, Option<f32>) {
+    let grid_area_size = Size {
+        width: grid_area.right - grid_area.left
+        height: grid_area.bottom - grid_area.top
+    }
+
+    // Extract all Copy fields from style before mutating tree
+    let style: view Style = tree.get_style(node)
+    let overflow = style.overflow
+    let contain = style.contain
+    let scrollbar_width = style.scrollbar_width
+    let aspect_ratio = style.aspect_ratio
+    let is_replaced = style.is_replaced()
+    let item_direction = style.direction
+    let justify_self = (style.justify_self ?? container_alignment_styles.horizontal)
+        .resolve_self_relative(item_direction, direction, true)
+    let align_self = (style.align_self ?? container_alignment_styles.vertical)
+        .resolve_self_relative(item_direction, direction, false)
+    let position = style.position
+
+    let inset_horizontal = line_lpa_maybe_resolve(
+        style.inset.horizontal_components(),
+        containing_block_size.width,
+        { val, basis => tree.calc(val, basis) },
+    )
+    let inset_vertical = line_lpa_maybe_resolve(
+        style.inset.vertical_components(),
+        containing_block_size.height,
+        { val, basis => tree.calc(val, basis) },
+    )
+    let padding = rect_lp_resolve_or_zero_opt(
+        style.padding,
+        containing_block_size.width,
+        { val, basis => tree.calc(val, basis) },
+    )
+    let border = rect_lp_resolve_or_zero_opt(
+        style.border,
+        containing_block_size.width,
+        { val, basis => tree.calc(val, basis) },
+    )
+    let padding_border_size = padding.add(border).sum_axes()
+    let box_sizing_adjustment = if style.box_sizing is .ContentBox { padding_border_size } else { SIZE_ZERO }
+
+    let size_style = style.size
+    let inherent_size = size_opt_maybe_add_f32(
+        size_dim_maybe_resolve(size_style, containing_block_size, { val, basis => tree.calc(val, basis) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+    let pb_opt: Size<Option<f32>> = Size { width: .Some(padding_border_size.width), height: .Some(padding_border_size.height) }
+    let min_size = size_opt_maybe_max_f32(
+        size_opt_maybe_add_f32(
+            size_lpa_maybe_resolve(style.min_size, containing_block_size, { val, basis => tree.calc(val, basis) }),
+            box_sizing_adjustment,
+        ).or(pb_opt),
+        padding_border_size,
+    ).maybe_apply_aspect_ratio(aspect_ratio)
+    let max_size = size_opt_maybe_add_f32(
+        size_lpa_maybe_resolve(style.max_size, containing_block_size, { val, basis => tree.calc(val, basis) })
+            .maybe_apply_aspect_ratio(aspect_ratio),
+        box_sizing_adjustment,
+    )
+
+    let margin = rect_lpa_maybe_resolve_opt(
+        style.margin,
+        containing_block_size.width,
+        { val, basis => tree.calc(val, basis) },
+    )
+
+    let alignment_styles = InBothAbsAxis {
+        horizontal: match justify_self.keyword {
+            .Normal => {
+                if normal_as_start.horizontal
+                    || inherent_size.width.is_some()
+                    || size_style.width.is_sizing_keyword()
+                    || is_replaced
+                {
+                    ALIGN_ITEMS_START
+                } else {
+                    ALIGN_ITEMS_STRETCH
+                }
+            }
+            _ => justify_self
+        }
+        vertical: match align_self.keyword {
+            .Normal => {
+                if normal_as_start.vertical
+                    || inherent_size.height.is_some()
+                    || size_style.height.is_sizing_keyword()
+                    || aspect_ratio.is_some()
+                    || is_replaced
+                {
+                    ALIGN_ITEMS_START
+                } else {
+                    ALIGN_ITEMS_STRETCH
+                }
+            }
+            _ => align_self
+        }
+    }
+
+    let grid_area_minus_item_margins_size = Size {
+        width: f32_max(f32_maybe_sub(f32_maybe_sub(grid_area_size.width, margin.left), margin.right), 0.0)
+        height: f32_max(f32_maybe_sub(f32_maybe_sub(grid_area_size.height, margin.top), margin.bottom) - baseline_shim, 0.0)
+    }
+
+    let keyword_width: Option<SizingKeywordResolution> = if inherent_size.width.is_none() {
+        resolve_sizing_keyword(
+            size_style.width,
+            .Some(grid_area_minus_item_margins_size.width),
+            containing_block_size.width,
+            { val, basis => tree.calc(val, basis) },
+        )
+    } else {
+        .None
+    }
+    let keyword_height: Option<SizingKeywordResolution> = if inherent_size.height.is_none() {
+        resolve_sizing_keyword(
+            size_style.height,
+            .Some(grid_area_minus_item_margins_size.height),
+            containing_block_size.height,
+            { val, basis => tree.calc(val, basis) },
+        )
+    } else {
+        .None
+    }
+
+    let keyword_measured_size: Size<Option<f32>> = match (keyword_width, keyword_height) {
+        (.Some(.Measure(aw)), .Some(.Measure(ah))) if !position.is_out_of_flow() => {
+            let m = tree.measure_child_size_both(
+                node,
+                SIZE_NONE,
+                containing_block_size,
+                Size { width: aw, height: ah },
+                .InherentSize,
+                LINE_FALSE,
+                measure,
+            )
+            Size { width: .Some(m.width), height: .Some(m.height) }
+        }
+        _ => SIZE_NONE
+    }
+
+    let width: Option<f32> = match inherent_size.width {
+        .Some(w) => .Some(w)
+        .None => {
+            let derived: Option<f32> = .None
+            if position.is_out_of_flow() {
+                if inset_horizontal.start is .Some(left) && inset_horizontal.end is .Some(right) {
+                    derived = .Some(f32_max(grid_area_minus_item_margins_size.width - left - right, 0.0))
+                }
+            }
+            if derived.is_some() {
+                derived
+            } else if keyword_width is .Some(res) {
+                match res {
+                    .Exact(w) => .Some(w)
+                    .Measure(aw) => match keyword_measured_size.width {
+                        .Some(w) => .Some(w)
+                        .None => .Some(tree.measure_child_size(
+                            node,
+                            SIZE_NONE,
+                            containing_block_size,
+                            Size { width: aw, height: .Definite(grid_area_minus_item_margins_size.height) },
+                            .InherentSize,
+                            .Horizontal,
+                            LINE_FALSE,
+                            measure,
+                        ))
+                    }
+                }
+            } else if margin.left.is_some()
+                && margin.right.is_some()
+                && alignment_styles.horizontal == ALIGN_ITEMS_STRETCH
+                && !position.is_out_of_flow()
+            {
+                .Some(grid_area_minus_item_margins_size.width)
+            } else {
+                .None
+            }
+        }
+    }
+
+    let after_w = Size { width, height: inherent_size.height }.maybe_apply_aspect_ratio(aspect_ratio)
+    let cur_w = after_w.width
+
+    let height_is_definite: bool = true
+    let height: Option<f32> = match after_w.height {
+        .Some(h) => .Some(h)
+        .None => {
+            let derived: Option<f32> = .None
+            if position.is_out_of_flow() {
+                if inset_vertical.start is .Some(top) && inset_vertical.end is .Some(bottom) {
+                    derived = .Some(f32_max(grid_area_minus_item_margins_size.height - top - bottom, 0.0))
+                }
+            }
+            if derived.is_some() {
+                derived
+            } else if keyword_height is .Some(res) {
+                match res {
+                    .Exact(h) => .Some(h)
+                    .Measure(ah) => {
+                        height_is_definite = false
+                        match keyword_measured_size.height {
+                            .Some(h) => .Some(h)
+                            .None => {
+                                let w_avail: AvailableSpace = match cur_w {
+                                    .Some(w) => .Definite(w)
+                                    .None => .Definite(grid_area_minus_item_margins_size.width)
+                                }
+                                .Some(tree.measure_child_size(
+                                    node,
+                                    Size { width: cur_w, height: .None },
+                                    containing_block_size,
+                                    Size { width: w_avail, height: ah },
+                                    .InherentSize,
+                                    .Vertical,
+                                    LINE_FALSE,
+                                    measure,
+                                ))
+                            }
+                        }
+                    }
+                }
+            } else if margin.top.is_some()
+                && margin.bottom.is_some()
+                && alignment_styles.vertical == ALIGN_ITEMS_STRETCH
+                && !position.is_out_of_flow()
+            {
+                .Some(grid_area_minus_item_margins_size.height)
+            } else {
+                .None
+            }
+        }
+    }
+
+    let after_h = Size { width: cur_w, height }.maybe_apply_aspect_ratio(aspect_ratio)
+    let clamped_opt = size_opt_maybe_clamp(after_h, min_size, max_size)
+
+    let avail_definite = Size {
+        width: AvailableSpace.Definite(grid_area_minus_item_margins_size.width)
+        height: AvailableSpace.Definite(grid_area_minus_item_margins_size.height)
+    }
+
+    let size: Size<Option<f32>> = if position.is_out_of_flow() && (clamped_opt.width.is_none() || clamped_opt.height.is_none()) {
+        let m = tree.measure_child_size_both(
+            node,
+            clamped_opt,
+            containing_block_size,
+            avail_definite,
+            .InherentSize,
+            LINE_FALSE,
+            measure,
+        )
+        Size { width: .Some(m.width), height: .Some(m.height) }
+    } else {
+        clamped_opt
+    }
+
+    let layout_output = tree.compute_child_layout(
+        node,
+        LayoutInput {
+            run_mode: .PerformLayout
+            sizing_mode: .InherentSize
+            axis: .Both
+            known_dimensions: size
+            known_dimensions_are_definite: Size { width: true, height: height_is_definite }
+            parent_size: containing_block_size
+            available_space: avail_definite
+            vertical_margins_are_collapsible: LINE_FALSE
+        },
+        measure,
+    )
+
+    let final_size = size_f32_maybe_clamp(size.unwrap_or(layout_output.size), min_size, max_size)
+
+    let (x_base, x_margin) = align_item_within_area(
+        Line { start: grid_area.left, end: grid_area.right },
+        alignment_styles.horizontal,
+        final_size.width,
+        position,
+        inset_horizontal,
+        margin.horizontal_components(),
+        0.0,
+        direction,
+    )
+    let (y_without_relative_offset, y_margin) = align_item_within_area(
+        Line { start: grid_area.top, end: grid_area.bottom },
+        alignment_styles.vertical,
+        final_size.height,
+        position,
+        inset_vertical,
+        margin.vertical_components(),
+        baseline_shim,
+        .Ltr,
+    )
+
+    let x = x_base + grid_relative_offset(position, inset_horizontal, direction)
+    let y = y_without_relative_offset + grid_relative_offset(position, inset_vertical, .Ltr)
+
+    let scrollbar_size = Size {
+        width: if overflow.y is .Scroll { scrollbar_width } else { 0.0 }
+        height: if overflow.x is .Scroll { scrollbar_width } else { 0.0 }
+    }
+
+    let resolved_margin = Rect {
+        left: x_margin.start
+        right: x_margin.end
+        top: y_margin.start
+        bottom: y_margin.end
+    }
+
+    let item_candidates = layout_output.oof_candidates.take()
+    if !item_candidates.is_empty() {
+        item_candidates.translate(Point { x, y })
+        bubbled_candidates.append(mut item_candidates)
+    }
+
+    tree.set_unrounded_layout(
+        node,
+        Layout {
+            order
+            location: Point { x, y }
+            size: final_size
+            scrollable_overflow_rect: layout_output.scrollable_overflow_rect
+            scrollbar_size
+            padding
+            border
+            margin: resolved_margin
+        },
+    )
+
+    let contribution = compute_scrollable_overflow_contribution(
+        Point { x: x - padding_box_inset.left, y: y - padding_box_inset.top },
+        final_size,
+        layout_output.scrollable_overflow_rect.rect(),
+        border,
+        overflow,
+        contain,
+        overflow_container,
+        resolved_margin,
+    )
+
+    let baseline = child_first_baseline(layout_output.baselines.first, final_size.height, overflow.y)
+    (contribution, y_without_relative_offset, final_size.height, baseline)
+}

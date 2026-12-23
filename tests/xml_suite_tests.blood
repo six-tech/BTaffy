@@ -1,0 +1,61 @@
+namespace taffy
+
+test "xml: leaf (60)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("leaf", 60)?
+    }
+}
+
+test "xml: contain (32)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("contain", 32)?
+    }
+}
+
+test "xml: flex (2848)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("flex", 2848)?
+    }
+}
+
+test "xml: block (1156)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("block", 1156)?
+    }
+}
+
+test "xml: float (236)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("float", 236)?
+    }
+}
+
+test "xml: blockflex (52)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("blockflex", 52)?
+    }
+}
+
+test "xml: grid (2400)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("grid", 2400)?
+    }
+}
+
+test "xml: blockgrid (56)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("blockgrid", 56)?
+    }
+}
+
+test "xml: gridflex (44)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("gridflex", 44)?
+    }
+}
+
+test "xml: grid_lanes (476)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert_xml_group("grid_lanes", 476)?
+    }
+}

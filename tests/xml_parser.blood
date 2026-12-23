@@ -1,0 +1,672 @@
+namespace taffy
+
+/// Error returned when XML parsing fails.
+@derive(Eq, Show)
+pub struct XmlError {
+    pub message: str
+    pub pos: u64
+}
+
+/// Discriminator for XML DOM nodes.
+@derive(Copy, Eq, Show)
+pub enum XmlNodeKind {
+    Element
+    Text
+}
+
+/// A single XML attribute on an element.
+@derive(Eq, Show)
+pub struct XmlAttr {
+    pub name: str
+    pub value: str
+}
+
+/// An XML DOM node (either an Element with tag, attributes, and children, or a Text node).
+pub struct XmlNode {
+    pub kind: XmlNodeKind
+    pub tag: str
+    pub text_val: str
+    pub attrs: Vec<XmlAttr>
+    pub child_nodes: Vec<XmlNode>
+}
+
+/// A parsed XML document owning its root element.
+pub struct XmlDoc {
+    pub root: XmlNode
+}
+
+/// Parse an XML string into a DOM document.
+pub fn parse_xml(input: str) -> XmlDoc fails { XmlError } {
+    XmlDoc.parse(input)?
+}
+
+/// Parse an XML string into an `XmlDoc`.
+pub fn XmlDoc.parse(input: str) -> XmlDoc fails { XmlError } {
+    let len: u64 = input.len()
+    let pos: u64 = 0
+
+    // Skip optional UTF-8 BOM (EF BB BF).
+    if len >= 3 && input.byte(0) == 0xEF && input.byte(1) == 0xBB && input.byte(2) == 0xBF {
+        pos = 3
+    }
+
+    let stack: Vec<XmlNode> = []
+    let root_opt: Option<XmlNode> = .None
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let can_merge_text: bool = false
+
+    while pos < len {
+        let b: u8 = input.byte(pos)
+        if b == '<' {
+            if pos + 1 >= len {
+                fail XmlError { message: "unexpected EOF after '<'", pos }
+            }
+            let next: u8 = input.byte(pos + 1)
+            if next == '!' {
+                // Comment <!-- ... -->, CDATA <![CDATA[ ... ]]>, or DOCTYPE <!DOCTYPE ...>
+                if starts_at(input, pos, "<!--") {
+                    pos = skip_comment(input, pos)?
+                    can_merge_text = false
+                } else if starts_at(input, pos, "<![CDATA[") {
+                    if stack.is_empty() {
+                        fail XmlError { message: "CDATA outside root element", pos }
+                    }
+                    let cdata_res = parse_cdata(input, pos, mut scratch)?
+                    pos = cdata_res.0
+                    let top_idx: u64 = stack.len() - 1
+                    push_text_child(mut stack[top_idx], move cdata_res.1, can_merge_text)
+                    can_merge_text = true
+                } else if starts_at(input, pos, "<!DOCTYPE") {
+                    if !stack.is_empty() || root_opt.is_some() {
+                        fail XmlError { message: "DOCTYPE only allowed in prolog", pos }
+                    }
+                    pos = skip_doctype(input, pos)?
+                    can_merge_text = false
+                } else {
+                    fail XmlError { message: "unsupported '<!' construct", pos }
+                }
+            } else if next == '?' {
+                pos = skip_pi(input, pos)?
+                can_merge_text = false
+            } else if next == '/' {
+                // Closing tag </name>
+                can_merge_text = false
+                if stack.is_empty() {
+                    fail XmlError { message: "unexpected closing tag", pos }
+                }
+                let close_start: u64 = pos
+                pos += 2
+                let name_end: u64 = scan_name(input, pos)?
+                let close_name: view str = input[pos..name_end]
+                pos = skip_ws(input, name_end)
+                if pos >= len || input.byte(pos) != '>' {
+                    fail XmlError { message: "expected '>' in closing tag", pos }
+                }
+                pos += 1
+
+                let elem = stack.pop() catch {
+                    std.NotFound {} => fail XmlError { message: "unexpected closing tag", pos: close_start }
+                }
+                if elem.tag != close_name {
+                    fail XmlError { message: "mismatched closing tag: expected '${elem.tag}', got '$close_name'", pos: close_start }
+                }
+                if stack.is_empty() {
+                    if root_opt.is_some() {
+                        fail XmlError { message: "multiple root elements", pos: close_start }
+                    }
+                    root_opt = .Some(move elem)
+                } else {
+                    let parent_idx: u64 = stack.len() - 1
+                    stack[parent_idx].child_nodes.push(move elem)
+                }
+            } else {
+                // Opening or self-closing tag <name ...> or <name .../>
+                can_merge_text = false
+                if stack.is_empty() && root_opt.is_some() {
+                    fail XmlError { message: "multiple root elements", pos }
+                }
+                let open_start: u64 = pos
+                pos += 1
+                let name_end: u64 = scan_name(input, pos)?
+                let tag_name: str = input[pos..name_end].clone()
+                pos = name_end
+
+                let attrs: Vec<XmlAttr> = []
+                let self_closing: bool = false
+
+                loop {
+                    let ws_start: u64 = pos
+                    pos = skip_ws(input, pos)
+                    if pos >= len {
+                        fail XmlError { message: "unterminated start tag", pos: open_start }
+                    }
+                    let ch: u8 = input.byte(pos)
+                    if ch == '>' {
+                        pos += 1
+                        break
+                    } else if ch == '/' {
+                        if pos + 1 >= len || input.byte(pos + 1) != '>' {
+                            fail XmlError { message: "expected '/>' in self-closing tag", pos }
+                        }
+                        pos += 2
+                        self_closing = true
+                        break
+                    } else {
+                        if pos == ws_start {
+                            fail XmlError { message: "expected whitespace before attribute", pos }
+                        }
+                        let attr_name_end: u64 = scan_name(input, pos)?
+                        let attr_name: str = input[pos..attr_name_end].clone()
+                        pos = skip_ws(input, attr_name_end)
+                        if pos >= len || input.byte(pos) != '=' {
+                            fail XmlError { message: "expected '=' after attribute name", pos }
+                        }
+                        pos = skip_ws(input, pos + 1)
+                        if pos >= len {
+                            fail XmlError { message: "expected attribute value", pos }
+                        }
+                        let quote: u8 = input.byte(pos)
+                        if quote != '"' && quote != '\'' {
+                            fail XmlError { message: "expected quote around attribute value", pos }
+                        }
+                        let val_res = parse_attr_value(input, pos + 1, quote, mut scratch)?
+                        pos = val_res.0
+                        // Check duplicate attribute
+                        for existing in attrs {
+                            if existing.name == attr_name {
+                                fail XmlError { message: "duplicate attribute '$attr_name'", pos: ws_start }
+                            }
+                        }
+                        attrs.push(XmlAttr { name: move attr_name, value: move val_res.1 })
+                    }
+                }
+
+                let node = XmlNode {
+                    kind: .Element
+                    tag: move tag_name
+                    text_val: ""
+                    attrs: move attrs
+                    child_nodes: []
+                }
+                if self_closing {
+                    if stack.is_empty() {
+                        root_opt = .Some(move node)
+                    } else {
+                        let parent_idx: u64 = stack.len() - 1
+                        stack[parent_idx].child_nodes.push(move node)
+                    }
+                } else {
+                    stack.push(move node)
+                }
+            }
+        } else {
+            // Text outside or inside an element
+            if stack.is_empty() {
+                let next_pos: u64 = skip_ws(input, pos)
+                if next_pos == pos {
+                    fail XmlError { message: "unexpected text outside root element", pos }
+                }
+                pos = next_pos
+            } else {
+                let text_res = parse_text(input, pos, mut scratch)?
+                pos = text_res.0
+                let top_idx: u64 = stack.len() - 1
+                push_text_child(mut stack[top_idx], move text_res.1, can_merge_text)
+                can_merge_text = true
+            }
+        }
+    }
+
+    if !stack.is_empty() {
+        let unclosed_idx: u64 = stack.len() - 1
+        fail XmlError { message: "unclosed tag '${stack[unclosed_idx].tag}'", pos: len }
+    }
+
+    match move root_opt {
+        .Some(root) => XmlDoc { root: move root }
+        .None => fail XmlError { message: "empty XML document (no root element)", pos: 0 }
+    }
+}
+
+/// Returns a borrowed view of the document's root element.
+pub fn XmlDoc.root_element(doc: XmlDoc) -> view XmlNode {
+    doc.root
+}
+
+/// Returns `true` if this node is an element node.
+pub fn XmlNode.is_element(node: XmlNode) -> bool {
+    node.kind is .Element
+}
+
+/// Returns `true` if this node is a text node.
+pub fn XmlNode.is_text(node: XmlNode) -> bool {
+    node.kind is .Text
+}
+
+/// Returns the element's tag name (empty string for text nodes).
+pub fn XmlNode.tag_name(node: XmlNode) -> view str {
+    node.tag
+}
+
+/// Returns `true` if this node is an element with tag name `name`.
+pub fn XmlNode.has_tag_name(node: XmlNode, name: str) -> bool {
+    node.kind is .Element && node.tag == name
+}
+
+/// Returns a cloned copy of the named attribute value, or `.None` if absent.
+pub fn XmlNode.attr(node: XmlNode, name: str) -> Option<str> {
+    for a in node.attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns a zero-allocation borrowed view of the named attribute value, or `.None` if absent.
+pub fn XmlNode.attr_view(node: XmlNode, name: str) -> Option<view str> {
+    for i in 0..node.attrs.len() {
+        if node.attrs[i].name == name {
+            return .Some(node.attrs[i].value)
+        }
+    }
+    .None
+}
+
+/// Returns the node's text content (matching `roxmltree::Node::text()`):
+/// for a Text node, returns its text; for an Element node, returns the text of its first
+/// Text child, or `.None` if it has no Text child.
+pub fn XmlNode.text(node: XmlNode) -> Option<str> {
+    match node.text_view() {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+/// Zero-allocation borrowed view of `XmlNode.text()`.
+pub fn XmlNode.text_view(node: XmlNode) -> Option<view str> {
+    if node.kind is .Text {
+        return .Some(node.text_val)
+    }
+    for i in 0..node.child_nodes.len() {
+        if node.child_nodes[i].kind is .Text {
+            return .Some(node.child_nodes[i].text_val)
+        }
+    }
+    .None
+}
+
+/// Returns a borrowed slice of all child nodes (both elements and text).
+pub fn XmlNode.children(node: XmlNode) -> [XmlNode] {
+    node.child_nodes.view_of()
+}
+
+/// Returns a borrowed view of the first child that is an element, or `.None`.
+pub fn XmlNode.first_element_child(node: XmlNode) -> Option<view XmlNode> {
+    for i in 0..node.child_nodes.len() {
+        if node.child_nodes[i].kind is .Element {
+            return .Some(node.child_nodes[i])
+        }
+    }
+    .None
+}
+
+/// Returns a borrowed view of the first element child with the given tag name, or `.None`.
+pub fn XmlNode.find_element_child(node: XmlNode, tag: str) -> Option<view XmlNode> {
+    for i in 0..node.child_nodes.len() {
+        if node.child_nodes[i].kind is .Element && node.child_nodes[i].tag == tag {
+            return .Some(node.child_nodes[i])
+        }
+    }
+    .None
+}
+
+/// Counts how many direct children are element nodes.
+pub fn XmlNode.element_child_count(node: XmlNode) -> u64 {
+    let count: u64 = 0
+    for c in node.child_nodes {
+        if c.kind is .Element {
+            count += 1
+        }
+    }
+    count
+}
+
+// ============================================================================
+// Private parser helpers
+// ============================================================================
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let pos: u64 = start
+    let len: u64 = s.len()
+    while pos < len && is_xml_ws(s.byte(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+priv fn starts_at(s: str, pos: u64, prefix: str) -> bool {
+    let plen: u64 = prefix.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for i in 0..plen {
+        if s.byte(pos + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == ':' || b >= 0x80
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    is_name_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+priv fn scan_name(s: str, start: u64) -> u64 fails { XmlError } {
+    let len: u64 = s.len()
+    if start >= len || !is_name_start(s.byte(start)) {
+        fail XmlError { message: "expected XML name", pos: start }
+    }
+    let pos: u64 = start + 1
+    while pos < len && is_name_char(s.byte(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+priv fn skip_comment(s: str, start: u64) -> u64 fails { XmlError } {
+    let len: u64 = s.len()
+    let pos: u64 = start + 4
+    while pos + 2 < len {
+        if s.byte(pos) == '-' && s.byte(pos + 1) == '-' {
+            if s.byte(pos + 2) == '>' {
+                return pos + 3
+            }
+            fail XmlError { message: "'--' is not allowed inside XML comment", pos }
+        }
+        pos += 1
+    }
+    fail XmlError { message: "unterminated XML comment", pos: start }
+}
+
+priv fn skip_pi(s: str, start: u64) -> u64 fails { XmlError } {
+    let len: u64 = s.len()
+    let pos: u64 = start + 2
+    // Require a target name after <?
+    pos = scan_name(s, pos)?
+    while pos + 1 < len {
+        if s.byte(pos) == '?' && s.byte(pos + 1) == '>' {
+            return pos + 2
+        }
+        pos += 1
+    }
+    fail XmlError { message: "unterminated processing instruction", pos: start }
+}
+
+priv fn skip_doctype(s: str, start: u64) -> u64 fails { XmlError } {
+    let len: u64 = s.len()
+    let pos: u64 = start + 9
+    let bracket_depth: u64 = 0
+    while pos < len {
+        let b: u8 = s.byte(pos)
+        if b == '[' {
+            bracket_depth += 1
+        } else if b == ']' {
+            if bracket_depth > 0 {
+                bracket_depth -= 1
+            }
+        } else if b == '>' && bracket_depth == 0 {
+            return pos + 1
+        } else if b == '"' || b == '\'' {
+            let q: u8 = b
+            pos += 1
+            while pos < len && s.byte(pos) != q {
+                pos += 1
+            }
+            if pos >= len {
+                fail XmlError { message: "unterminated string in DOCTYPE", pos: start }
+            }
+        }
+        pos += 1
+    }
+    fail XmlError { message: "unterminated DOCTYPE", pos: start }
+}
+
+priv fn push_text_child(mut parent: XmlNode, move text: str, merge_if_prev_text: bool) {
+    if merge_if_prev_text && !parent.child_nodes.is_empty() {
+        let last_idx: u64 = parent.child_nodes.len() - 1
+        if parent.child_nodes[last_idx].kind is .Text {
+            parent.child_nodes[last_idx].text_val.push(text)
+            return
+        }
+    }
+    parent.child_nodes.push(XmlNode {
+        kind: .Text
+        tag: ""
+        text_val: move text
+        attrs: []
+        child_nodes: []
+    })
+}
+
+priv fn parse_cdata(s: str, start: u64, mut scratch: std.bytes.Bytes) -> (u64, str) fails { XmlError } {
+    let len: u64 = s.len()
+    let content_start: u64 = start + 9
+    let pos: u64 = content_start
+    let needs_norm: bool = false
+
+    while pos + 2 < len {
+        let b: u8 = s.byte(pos)
+        if b == ']' && s.byte(pos + 1) == ']' && s.byte(pos + 2) == '>' {
+            if !needs_norm {
+                return (pos + 3, s[content_start..pos].clone())
+            }
+            scratch.clear()
+            let i: u64 = content_start
+            while i < pos {
+                let c: u8 = s.byte(i)
+                if c == '\r' {
+                    scratch.push_byte('\n')
+                    if i + 1 < pos && s.byte(i + 1) == '\n' {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                } else {
+                    scratch.push_byte(c)
+                    i += 1
+                }
+            }
+            let out = scratch.to_str() catch {
+                std.Malformed {} => fail XmlError { message: "invalid UTF-8 in CDATA", pos: content_start }
+            }
+            return (pos + 3, move out)
+        }
+        if b == '\r' {
+            needs_norm = true
+        }
+        pos += 1
+    }
+    fail XmlError { message: "unterminated CDATA section", pos: start }
+}
+
+priv fn parse_text(s: str, start: u64, mut scratch: std.bytes.Bytes) -> (u64, str) fails { XmlError } {
+    let len: u64 = s.len()
+    let pos: u64 = start
+    let needs_decode: bool = false
+
+    while pos < len {
+        let b: u8 = s.byte(pos)
+        if b == '<' {
+            break
+        }
+        if b == '&' || b == '\r' {
+            needs_decode = true
+        }
+        pos += 1
+    }
+
+    if !needs_decode {
+        return (pos, s[start..pos].clone())
+    }
+
+    scratch.clear()
+    let i: u64 = start
+    while i < pos {
+        let b: u8 = s.byte(i)
+        if b == '\r' {
+            scratch.push_byte('\n')
+            if i + 1 < pos && s.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if b == '&' {
+            i = decode_entity(s, i, pos, mut scratch)?
+        } else {
+            scratch.push_byte(b)
+            i += 1
+        }
+    }
+    let out = scratch.to_str() catch {
+        std.Malformed {} => fail XmlError { message: "invalid UTF-8 in text node", pos: start }
+    }
+    (pos, move out)
+}
+
+priv fn parse_attr_value(s: str, start: u64, quote: u8, mut scratch: std.bytes.Bytes) -> (u64, str) fails { XmlError } {
+    let len: u64 = s.len()
+    let pos: u64 = start
+    let needs_decode: bool = false
+
+    while pos < len {
+        let b: u8 = s.byte(pos)
+        if b == quote {
+            break
+        }
+        if b == '<' {
+            fail XmlError { message: "'<' is not allowed in attribute value", pos }
+        }
+        if b == '&' || b == '\r' || b == '\n' || b == '\t' {
+            needs_decode = true
+        }
+        pos += 1
+    }
+
+    if pos >= len {
+        fail XmlError { message: "unterminated attribute value", pos: start }
+    }
+
+    if !needs_decode {
+        return (pos + 1, s[start..pos].clone())
+    }
+
+    scratch.clear()
+    let i: u64 = start
+    while i < pos {
+        let b: u8 = s.byte(i)
+        if b == '\r' {
+            // XML 1.0 §3.3.3: CR/CRLF in attribute value normalizes to single space
+            scratch.push_byte(' ')
+            if i + 1 < pos && s.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if b == '\n' || b == '\t' {
+            scratch.push_byte(' ')
+            i += 1
+        } else if b == '&' {
+            i = decode_entity(s, i, pos, mut scratch)?
+        } else {
+            scratch.push_byte(b)
+            i += 1
+        }
+    }
+    let out = scratch.to_str() catch {
+        std.Malformed {} => fail XmlError { message: "invalid UTF-8 in attribute value", pos: start }
+    }
+    (pos + 1, move out)
+}
+
+priv fn decode_entity(s: str, amp_pos: u64, limit: u64, mut out: std.bytes.Bytes) -> u64 fails { XmlError } {
+    let semi: u64 = amp_pos + 1
+    while semi < limit && s.byte(semi) != ';' {
+        semi += 1
+    }
+    if semi >= limit {
+        fail XmlError { message: "unterminated entity reference", pos: amp_pos }
+    }
+    let ent: view str = s[(amp_pos + 1)..semi]
+    if ent == "amp" {
+        out.push_byte('&')
+        return semi + 1
+    } else if ent == "lt" {
+        out.push_byte('<')
+        return semi + 1
+    } else if ent == "gt" {
+        out.push_byte('>')
+        return semi + 1
+    } else if ent == "quot" {
+        out.push_byte('"')
+        return semi + 1
+    } else if ent == "apos" {
+        out.push_byte('\'')
+        return semi + 1
+    } else if ent.len() >= 2 && ent.byte(0) == '#' {
+        let codepoint: u32 = 0
+        if ent.byte(1) == 'x' {
+            if ent.len() == 2 {
+                fail XmlError { message: "empty hex character reference", pos: amp_pos }
+            }
+            for i in 2..ent.len() {
+                let d: u8 = ent.byte(i)
+                let digit: u32 = if d >= '0' && d <= '9' {
+                    (d - '0').to_u32()
+                } else if d >= 'a' && d <= 'f' {
+                    (d - 'a' + 10).to_u32()
+                } else if d >= 'A' && d <= 'F' {
+                    (d - 'A' + 10).to_u32()
+                } else {
+                    fail XmlError { message: "invalid hex digit in character reference", pos: amp_pos }
+                }
+                if codepoint > 0x10FFFF {
+                    fail XmlError { message: "character reference out of range", pos: amp_pos }
+                }
+                codepoint = codepoint * 16 + digit
+            }
+        } else {
+            for i in 1..ent.len() {
+                let d: u8 = ent.byte(i)
+                if d < '0' || d > '9' {
+                    fail XmlError { message: "invalid decimal digit in character reference", pos: amp_pos }
+                }
+                if codepoint > 0x10FFFF {
+                    fail XmlError { message: "character reference out of range", pos: amp_pos }
+                }
+                codepoint = codepoint * 10 + (d - '0').to_u32()
+            }
+        }
+        if !is_valid_xml_char(codepoint) {
+            fail XmlError { message: "invalid XML Unicode scalar in character reference", pos: amp_pos }
+        }
+        let _ = out.push_scalar(codepoint)
+        return semi + 1
+    }
+    fail XmlError { message: "unknown entity reference '&$ent;'", pos: amp_pos }
+}
+
+priv fn is_valid_xml_char(cp: u32) -> bool {
+    cp == 0x9 || cp == 0xA || cp == 0xD
+        || (cp >= 0x20 && cp <= 0xD7FF)
+        || (cp >= 0xE000 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0x10FFFF)
+}

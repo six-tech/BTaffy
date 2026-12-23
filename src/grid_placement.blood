@@ -1,0 +1,249 @@
+namespace taffy
+
+// ---------------------------------------------------------------------------
+// Grid item placement algorithm (exact port of grid/placement.rs)
+// ---------------------------------------------------------------------------
+
+/// Advance a placement cursor by one track, saturating at `i16.MAX`.
+pub fn advance_placement_position(position: OriginZeroLine) -> OriginZeroLine {
+    OriginZeroLine { raw: position.raw.saturating_add(1) }
+}
+
+/// Resolve an indefinite span starting at `position`, clamping to `[i16.MIN, i16.MAX]`.
+pub fn resolve_indefinite_grid_span(position: OriginZeroLine, span: u16) -> Line<OriginZeroLine> {
+    let pos: i32 = position.raw.to_i32()
+    let sp: i32 = span.to_i32()
+    let lo: i32 = std.i16.MIN.to_i32()
+    let hi: i32 = std.i16.MAX.to_i32()
+    let start_c: i32 = if pos < lo { lo } else if pos > hi { hi } else { pos }
+    let end_raw: i32 = pos + sp
+    let end_c: i32 = if end_raw < lo { lo } else if end_raw > hi { hi } else { end_raw }
+    Line {
+        start: OriginZeroLine { raw: start_c.to_i16() }
+        end: OriginZeroLine { raw: end_c.to_i16() }
+    }
+}
+
+/// Clamp a placement into `[-MAX_GRID_TRACKS, MAX_GRID_TRACKS]`, preserving span >= 1.
+priv fn clamp_span_to_limited_grid(span: Line<OriginZeroLine>) -> Line<OriginZeroLine> {
+    let max_start: i16 = MAX_OZ_LINE - 1
+    let start: i16 = if span.start.raw < MIN_OZ_LINE {
+        MIN_OZ_LINE
+    } else if span.start.raw > max_start {
+        max_start
+    } else {
+        span.start.raw
+    }
+    let min_end: i16 = start + 1
+    let end: i16 = if span.end.raw < min_end {
+        min_end
+    } else if span.end.raw > MAX_OZ_LINE {
+        MAX_OZ_LINE
+    } else {
+        span.end.raw
+    }
+    Line { start: OriginZeroLine { raw: start }, end: OriginZeroLine { raw: end } }
+}
+
+/// Record a grid item's definite placement in both `cell_occupancy_matrix` and `item`.
+priv fn record_grid_placement(
+    mut cell_occupancy_matrix: CellOccupancyMatrix,
+    mut item: GridItem,
+    primary_axis: AbsoluteAxis,
+    primary_span: Line<OriginZeroLine>,
+    secondary_span: Line<OriginZeroLine>,
+    placement_type: CellOccupancyState,
+) {
+    let p_span = clamp_span_to_limited_grid(primary_span)
+    let s_span = clamp_span_to_limited_grid(secondary_span)
+
+    cell_occupancy_matrix.mark_area_as(primary_axis, p_span, s_span, placement_type)
+
+    match primary_axis {
+        .Horizontal => {
+            item.column = p_span
+            item.row = s_span
+        }
+        .Vertical => {
+            item.column = s_span
+            item.row = p_span
+        }
+    }
+}
+
+/// Step 1: Place a single definitely placed item.
+priv fn place_definite_grid_item(
+    placement: InBothAbsAxis<Line<OriginZeroGridPlacement>>,
+    primary_axis: AbsoluteAxis,
+) -> (Line<OriginZeroLine>, Line<OriginZeroLine>) {
+    let primary_span = oz_placement_resolve_definite_grid_lines(placement.get(primary_axis))
+    let secondary_span = oz_placement_resolve_definite_grid_lines(placement.get(primary_axis.other_axis()))
+    (primary_span, secondary_span)
+}
+
+/// Step 2: Place a child with a definite secondary-axis position.
+priv fn place_definite_secondary_axis_item(
+    cell_occupancy_matrix: CellOccupancyMatrix,
+    placement: InBothAbsAxis<Line<OriginZeroGridPlacement>>,
+    auto_flow: GridAutoFlow,
+) -> (Line<OriginZeroLine>, Line<OriginZeroLine>) {
+    let primary_axis = auto_flow.primary_axis()
+    let secondary_axis = primary_axis.other_axis()
+    let primary_axis_grid_start_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_start_line()
+
+    let secondary_axis_placement = oz_placement_resolve_definite_grid_lines(placement.get(secondary_axis))
+    let starting_position = if auto_flow.is_dense() {
+        primary_axis_grid_start_line
+    } else {
+        cell_occupancy_matrix.auto_placement_cursor(primary_axis, secondary_axis_placement.start)
+            ?? primary_axis_grid_start_line
+    }
+    let primary_axis_span = oz_placement_indefinite_span(placement.get(primary_axis))
+
+    let position = starting_position
+    loop {
+        let primary_axis_placement = resolve_indefinite_grid_span(position, primary_axis_span)
+        match cell_occupancy_matrix.line_area_collision_jump(primary_axis, primary_axis_placement, secondary_axis_placement) {
+            .None => { return (primary_axis_placement, secondary_axis_placement) }
+            .Some(next_position) => { position = next_position }
+        }
+    }
+}
+
+/// Step 4: Place an item without a definite secondary-axis position.
+priv fn place_indefinitely_positioned_item(
+    cell_occupancy_matrix: CellOccupancyMatrix,
+    placement: InBothAbsAxis<Line<OriginZeroGridPlacement>>,
+    auto_flow: GridAutoFlow,
+    grid_position: (OriginZeroLine, OriginZeroLine),
+) -> (Line<OriginZeroLine>, Line<OriginZeroLine>) {
+    let primary_axis = auto_flow.primary_axis()
+    let secondary_axis = primary_axis.other_axis()
+
+    let primary_placement_style = placement.get(primary_axis)
+    let secondary_placement_style = placement.get(secondary_axis)
+
+    let secondary_span_len = oz_placement_indefinite_span(secondary_placement_style)
+    let has_definite_primary = oz_placement_is_definite(primary_placement_style)
+    let primary_axis_grid_start_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_start_line()
+    let primary_axis_grid_end_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_end_line()
+    let secondary_axis_grid_start_line = cell_occupancy_matrix.track_counts(secondary_axis).implicit_start_line()
+
+    let primary_idx = grid_position.0
+    let secondary_idx = grid_position.1
+
+    if has_definite_primary {
+        let primary_span = oz_placement_resolve_definite_grid_lines(primary_placement_style)
+
+        secondary_idx = if auto_flow.is_dense() {
+            secondary_axis_grid_start_line
+        } else if primary_span.start.raw < primary_idx.raw {
+            advance_placement_position(secondary_idx)
+        } else {
+            secondary_idx
+        }
+
+        loop {
+            let sec_span = resolve_indefinite_grid_span(secondary_idx, secondary_span_len)
+            match cell_occupancy_matrix.line_area_collision_jump(secondary_axis, sec_span, primary_span) {
+                .Some(next_pos) => { secondary_idx = next_pos }
+                .None => { return (primary_span, sec_span) }
+            }
+        }
+    } else {
+        let primary_span_len = oz_placement_indefinite_span(primary_placement_style)
+        let spans_all_primary_tracks = primary_span_len.to_u64() >= cell_occupancy_matrix.track_counts(primary_axis).len()
+
+        loop {
+            let p_span = resolve_indefinite_grid_span(primary_idx, primary_span_len)
+            let s_span = resolve_indefinite_grid_span(secondary_idx, secondary_span_len)
+
+            if p_span.end.raw > primary_axis_grid_end_line.raw {
+                if primary_idx == primary_axis_grid_start_line {
+                    return (p_span, s_span)
+                }
+                secondary_idx = advance_placement_position(secondary_idx)
+                primary_idx = primary_axis_grid_start_line
+                continue
+            }
+
+            if spans_all_primary_tracks {
+                match cell_occupancy_matrix.occupied_track_jump(secondary_axis, s_span) {
+                    .Some(next_pos) => {
+                        secondary_idx = next_pos
+                        primary_idx = primary_axis_grid_start_line
+                        continue
+                    }
+                    .None => { return (p_span, s_span) }
+                }
+            }
+
+            match cell_occupancy_matrix.line_area_collision_jump(primary_axis, p_span, s_span) {
+                .Some(next_pos) => {
+                    primary_idx = next_pos
+                    continue
+                }
+                .None => { return (p_span, s_span) }
+            }
+        }
+    }
+}
+
+/// 8.5. Grid Item Placement Algorithm.
+/// Place all in-flow items into the grid, expanding `cell_occupancy_matrix` as required.
+pub fn place_grid_items(
+    mut cell_occupancy_matrix: CellOccupancyMatrix,
+    mut items: Vec<GridItem>,
+    placements: [InBothAbsAxis<Line<OriginZeroGridPlacement>>],
+    grid_auto_flow: GridAutoFlow,
+) {
+    assert items.len() == placements.len()
+    let primary_axis = grid_auto_flow.primary_axis()
+    let secondary_axis = primary_axis.other_axis()
+
+    // 1. Place children with definite positions in both axes
+    for i in 0..items.len() {
+        let placement = placements[i]
+        if !(oz_placement_is_definite(placement.horizontal) && oz_placement_is_definite(placement.vertical)) {
+            continue
+        }
+        let (p_span, s_span) = place_definite_grid_item(placement, primary_axis)
+        record_grid_placement(mut cell_occupancy_matrix, mut items[i], primary_axis, p_span, s_span, .DefinitelyPlaced)
+    }
+
+    // 2. Place remaining children with definite secondary axis positions
+    for i in 0..items.len() {
+        let placement = placements[i]
+        if !oz_placement_is_definite(placement.get(secondary_axis)) || oz_placement_is_definite(placement.get(primary_axis)) {
+            continue
+        }
+        let (p_span, s_span) = place_definite_secondary_axis_item(cell_occupancy_matrix, placement, grid_auto_flow)
+        record_grid_placement(mut cell_occupancy_matrix, mut items[i], primary_axis, p_span, s_span, .AutoPlaced)
+    }
+
+    // 4. Position the remaining grid items
+    let primary_axis_grid_start_line = cell_occupancy_matrix.track_counts(primary_axis).implicit_start_line()
+    let secondary_axis_grid_start_line = cell_occupancy_matrix.track_counts(secondary_axis).implicit_start_line()
+    let grid_start_position = (primary_axis_grid_start_line, secondary_axis_grid_start_line)
+    let grid_position = grid_start_position
+
+    for i in 0..items.len() {
+        let placement = placements[i]
+        if oz_placement_is_definite(placement.get(secondary_axis)) {
+            continue
+        }
+        let (p_span, s_span) = place_indefinitely_positioned_item(
+            cell_occupancy_matrix,
+            placement,
+            grid_auto_flow,
+            grid_position,
+        )
+        record_grid_placement(mut cell_occupancy_matrix, mut items[i], primary_axis, p_span, s_span, .AutoPlaced)
+
+        grid_position = if grid_auto_flow.is_dense() {
+            grid_start_position
+        } else {
+            (p_span.end, s_span.start)
+        }
+    }
+}

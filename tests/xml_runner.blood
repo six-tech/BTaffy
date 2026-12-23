@@ -1,0 +1,659 @@
+namespace taffy
+
+/// Failure record for a single XML layout fixture.
+@derive(Eq)
+pub struct XmlTestFailure {
+    pub fixture: str
+    pub reason: str
+}
+
+/// Summary report from running an entire XML fixture category.
+pub struct XmlGroupReport {
+    pub group: str
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub first_failures: Vec<XmlTestFailure>
+}
+
+/// Expected or computed layout tree node (exact port of `OutputNode` in Taffy v0.17.0 `tests/xml.rs`).
+pub struct OutputNode {
+    pub node_id: NodeId
+    pub location: Point<f32>
+    pub size: Size<f32>
+    pub scroll_size: Option<Size<f32>>
+    pub resolved_rows: Option<str>
+    pub resolved_columns: Option<str>
+    pub children: Vec<OutputNode>
+}
+
+/// Compare two `OutputNode` trees using Taffy's exact `< 0.1` tolerance for geometry & scroll sizes
+/// and `track_lists_match` for resolved grid track lists.
+pub fn OutputNode.matches(expected: OutputNode, actual: OutputNode) -> bool {
+    if expected.node_id != actual.node_id {
+        return false
+    }
+    if f32_abs(expected.location.x - actual.location.x) >= 0.1
+        || f32_abs(expected.location.y - actual.location.y) >= 0.1
+        || f32_abs(expected.size.width - actual.size.width) >= 0.1
+        || f32_abs(expected.size.height - actual.size.height) >= 0.1
+    {
+        return false
+    }
+
+    let scroll_ok: bool = match (expected.scroll_size, actual.scroll_size) {
+        (.Some(e), .Some(a)) => f32_abs(e.width - a.width) < 0.1 && f32_abs(e.height - a.height) < 0.1
+        _ => true
+    }
+    if !scroll_ok {
+        return false
+    }
+
+    let rows_ok: bool = match (expected.resolved_rows, actual.resolved_rows) {
+        (.Some(e), .Some(a)) => track_lists_match(e, a) catch { std.Malformed { .. } => false }
+        _ => true
+    }
+    if !rows_ok {
+        return false
+    }
+
+    let cols_ok: bool = match (expected.resolved_columns, actual.resolved_columns) {
+        (.Some(e), .Some(a)) => track_lists_match(e, a) catch { std.Malformed { .. } => false }
+        _ => true
+    }
+    if !cols_ok {
+        return false
+    }
+
+    if expected.children.len() != actual.children.len() {
+        return false
+    }
+    for i in 0..expected.children.len() {
+        if !expected.children[i].matches(actual.children[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Format an `OutputNode` tree as a human-readable multi-line string for failure diagnostics.
+pub fn OutputNode.format_tree(node: OutputNode) -> str {
+    let out: str = "TREE\n"
+    format_output_node_rec(node, false, "", mut out)
+    out
+}
+
+priv fn format_output_node_rec(node: OutputNode, has_sibling: bool, prefix: str, mut out: str) {
+    out.push(prefix)
+    if has_sibling {
+        out.push("|-- ")
+    } else {
+        out.push("\\-- ")
+    }
+    out.push("Node(")
+    std.text.push_u64(mut out, node.node_id.raw)
+    out.push(") [x: ")
+    std.text.push_f32_shortest(mut out, node.location.x)
+    out.push(" y: ")
+    std.text.push_f32_shortest(mut out, node.location.y)
+    out.push(" w: ")
+    std.text.push_f32_shortest(mut out, node.size.width)
+    out.push(" h: ")
+    std.text.push_f32_shortest(mut out, node.size.height)
+    out.push("]")
+
+    if node.scroll_size is .Some(sc) {
+        out.push(" [scroll_w: ")
+        std.text.push_f32_shortest(mut out, sc.width)
+        out.push(" scroll_h: ")
+        std.text.push_f32_shortest(mut out, sc.height)
+        out.push("]")
+    }
+    if node.resolved_rows is .Some(r) {
+        out.push(" [rows: ")
+        out.push(r)
+        out.push("]")
+    }
+    if node.resolved_columns is .Some(c) {
+        out.push(" [columns: ")
+        out.push(c)
+        out.push("]")
+    }
+    out.push("\n")
+
+    let child_prefix: str = prefix.clone()
+    if has_sibling {
+        child_prefix.push("|   ")
+    } else {
+        child_prefix.push("    ")
+    }
+
+    let n: u64 = node.children.len()
+    for i in 0..n {
+        format_output_node_rec(node.children[i], i + 1 < n, child_prefix, mut out)
+    }
+}
+
+/// Exact port of `taffy_test_helpers::test_measure_function` wired into `TaffyTree<TestNodeContext>`.
+pub fn xml_test_measure_function(
+    inputs: LayoutInput,
+    _node_id: NodeId,
+    mut context: Option<TestNodeContext>,
+    style: Style,
+    pool: CalcPool,
+) -> LayoutOutput {
+    let is_horizontal_text: bool = match context {
+        .Some(ctx) => ctx.is_horizontal_ahem_text()
+        .None => false
+    }
+
+    let output: LayoutOutput = compute_leaf_layout(
+        inputs,
+        style,
+        { h, b => pool.eval(h, b) },
+        { kd, avail =>
+            match (kd.width, kd.height) {
+                (.Some(w), .Some(h)) => Size { width: w, height: h }
+                _ => {
+                    let taken: Option<TestNodeContext> = std.mem.replace(mut context, .None)
+                    match move taken {
+                        .None => Size { width: kd.width ?? 0.0, height: kd.height ?? 0.0 }
+                        .Some(ctx) => {
+                            let c: TestNodeContext = move ctx
+                            let tkd = TestKnownDimensions { width: kd.width, height: kd.height }
+                            let tavail = TestAvailableSize {
+                                width: to_test_avail(avail.width)
+                                height: to_test_avail(avail.height)
+                            }
+                            let measured: TestSize = c.measure(tkd, tavail)
+                            context = .Some(move c)
+                            Size { width: measured.width, height: measured.height }
+                        }
+                    }
+                }
+            }
+        },
+    )
+
+    // Ahem text (10px, line-height 1): ascent 8px and descent 2px per line
+    if is_horizontal_text {
+        let padding: Rect<f32> = rect_lp_resolve_or_zero_opt(
+            style.padding,
+            inputs.parent_size.width,
+            { h, b => pool.eval(h, b) },
+        )
+        let border: Rect<f32> = rect_lp_resolve_or_zero_opt(
+            style.border,
+            inputs.parent_size.width,
+            { h, b => pool.eval(h, b) },
+        )
+        let bl = compute_ahem_baselines(
+            output.size.height,
+            padding.top,
+            padding.bottom,
+            border.top,
+            border.bottom,
+        )
+        output.baselines = Baselines { first: .Some(bl.0), last: .Some(bl.1) }
+    }
+
+    output
+}
+
+priv fn to_test_avail(a: AvailableSpace) -> TestAvailableSpace {
+    match a {
+        .Definite(v) => .Definite(v)
+        .MinContent => .MinContent
+        .MaxContent => .MaxContent
+    }
+}
+
+/// Build a Taffy `Style` from an XML `<input>` element node (exact port of `build_style` in `tests/xml.rs`).
+pub fn build_xml_style(xnode: XmlNode, mut pool: CalcPool) -> Style fails { CssParseError } {
+    let grid_rows: GridTemplateTracks = match xnode.attr_view("grid-template-rows") {
+        .Some(v) => parse_grid_template_tracks(v, mut pool)?
+        .None => GridTemplateTracks { tracks: [], line_names: [] }
+    }
+    let grid_cols: GridTemplateTracks = match xnode.attr_view("grid-template-columns") {
+        .Some(v) => parse_grid_template_tracks(v, mut pool)?
+        .None => GridTemplateTracks { tracks: [], line_names: [] }
+    }
+    let auto_rows: Vec<TrackSizingFunction> = match xnode.attr_view("grid-auto-rows") {
+        .Some(v) => parse_grid_auto_tracks(v, mut pool)?.tracks
+        .None => []
+    }
+    let auto_cols: Vec<TrackSizingFunction> = match xnode.attr_view("grid-auto-columns") {
+        .Some(v) => parse_grid_auto_tracks(v, mut pool)?.tracks
+        .None => []
+    }
+
+    let aspect_ratio: Option<f32> = match xnode.attr_view("aspect-ratio") {
+        .Some(v) => (try parse_aspect_ratio(v)).ok()
+        .None => .None
+    }
+
+    Style {
+        display: match xnode.attr_view("display") { .Some(v) => parse_display(v)?, .None => Display.Flex }
+        direction: match xnode.attr_view("direction") { .Some(v) => parse_direction(v)?, .None => Direction.Ltr }
+        item_is_table: false
+        item_is_replaced: false
+        item_is_compressible_replaced: false
+        box_sizing: match xnode.attr_view("box-sizing") { .Some(v) => parse_box_sizing(v)?, .None => BoxSizing.BorderBox }
+        overflow: Point {
+            x: match xnode.attr_view("overflow-x") { .Some(v) => parse_overflow(v)?, .None => Overflow.Visible }
+            y: match xnode.attr_view("overflow-y") { .Some(v) => parse_overflow(v)?, .None => Overflow.Visible }
+        }
+        scrollbar_width: match xnode.attr_view("scrollbar-width") { .Some(v) => parse_f32(v)?, .None => 0.0 }
+        contain: match xnode.attr_view("contain") { .Some(v) => parse_contain(v)?, .None => CONTAIN_NONE }
+        float: match xnode.attr_view("float") { .Some(v) => parse_float(v)?, .None => Float.None }
+        clear: match xnode.attr_view("clear") { .Some(v) => parse_clear(v)?, .None => Clear.None }
+        position: match xnode.attr_view("position") { .Some(v) => parse_position(v)?, .None => Position.Static }
+
+        size: Size {
+            width: match xnode.attr_view("width") { .Some(v) => parse_dimension(v, mut pool)?, .None => DIM_AUTO }
+            height: match xnode.attr_view("height") { .Some(v) => parse_dimension(v, mut pool)?, .None => DIM_AUTO }
+        }
+        min_size: Size {
+            width: match xnode.attr_view("min-width") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_AUTO }
+            height: match xnode.attr_view("min-height") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_AUTO }
+        }
+        max_size: Size {
+            width: match xnode.attr_view("max-width") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_AUTO }
+            height: match xnode.attr_view("max-height") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_AUTO }
+        }
+        inset: Rect {
+            top: match xnode.attr_view("top") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_AUTO }
+            left: match xnode.attr_view("left") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_AUTO }
+            bottom: match xnode.attr_view("bottom") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_AUTO }
+            right: match xnode.attr_view("right") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_AUTO }
+        }
+        margin: Rect {
+            top: match xnode.attr_view("margin-top") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_ZERO }
+            left: match xnode.attr_view("margin-left") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_ZERO }
+            bottom: match xnode.attr_view("margin-bottom") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_ZERO }
+            right: match xnode.attr_view("margin-right") { .Some(v) => parse_length_percentage_auto(v, mut pool)?, .None => LPA_ZERO }
+        }
+        padding: Rect {
+            top: match xnode.attr_view("padding-top") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+            left: match xnode.attr_view("padding-left") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+            bottom: match xnode.attr_view("padding-bottom") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+            right: match xnode.attr_view("padding-right") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+        }
+        border: Rect {
+            top: match xnode.attr_view("border-top") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+            left: match xnode.attr_view("border-left") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+            bottom: match xnode.attr_view("border-bottom") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+            right: match xnode.attr_view("border-right") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+        }
+        gap: Size {
+            width: match xnode.attr_view("column-gap") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+            height: match xnode.attr_view("row-gap") { .Some(v) => parse_length_percentage(v, mut pool)?, .None => LP_ZERO }
+        }
+
+        aspect_ratio
+        align_items: match xnode.attr_view("align-items") { .Some(v) => parse_align_items(v)?, .None => ALIGN_ITEMS_NORMAL }
+        align_self: match xnode.attr_view("align-self") { .Some(v) => parse_align_self(v)?, .None => .None }
+        justify_items: match xnode.attr_view("justify-items") { .Some(v) => parse_align_items(v)?, .None => ALIGN_ITEMS_NORMAL }
+        justify_self: match xnode.attr_view("justify-self") { .Some(v) => parse_align_self(v)?, .None => .None }
+        align_content: match xnode.attr_view("align-content") { .Some(v) => parse_align_content(v)?, .None => ALIGN_CONTENT_NORMAL }
+        justify_content: match xnode.attr_view("justify-content") { .Some(v) => parse_align_content(v)?, .None => ALIGN_CONTENT_NORMAL }
+
+        text_align: match xnode.attr_view("text-align") { .Some(v) => parse_text_align(v)?, .None => TextAlign.Auto }
+        flex_direction: match xnode.attr_view("flex-direction") { .Some(v) => parse_flex_direction(v)?, .None => FlexDirection.Row }
+        flex_wrap: match xnode.attr_view("flex-wrap") { .Some(v) => parse_flex_wrap(v)?, .None => FlexWrap.NoWrap }
+        flex_line_count: match xnode.attr_view("flex-line-count") { .Some(v) => parse_u16(v)?, .None => 1 }
+        flex_grow: match xnode.attr_view("flex-grow") { .Some(v) => parse_f32(v)?, .None => 0.0 }
+        flex_shrink: match xnode.attr_view("flex-shrink") { .Some(v) => parse_f32(v)?, .None => 1.0 }
+        flex_basis: match xnode.attr_view("flex-basis") { .Some(v) => parse_dimension(v, mut pool)?, .None => DIM_AUTO }
+
+        grid_auto_flow: match xnode.attr_view("grid-auto-flow") { .Some(v) => parse_grid_auto_flow(v)?, .None => GridAutoFlow.Row }
+        grid_lanes_direction: match xnode.attr_view("grid-lanes-direction") { .Some(v) => parse_grid_lanes_direction(v)?, .None => GridLanesDirection.Normal }
+        fit_tolerance: match xnode.attr_view("fit-tolerance") { .Some(v) => parse_fit_tolerance(v, mut pool)?, .None => FIT_TOLERANCE_ZERO }
+
+        grid_template_rows: move grid_rows.tracks
+        grid_template_row_names: move grid_rows.line_names
+        grid_template_columns: move grid_cols.tracks
+        grid_template_column_names: move grid_cols.line_names
+        grid_auto_rows: move auto_rows
+        grid_auto_columns: move auto_cols
+        grid_template_areas: .None
+
+        grid_row: Line {
+            start: match xnode.attr_view("grid-row-start") { .Some(v) => parse_grid_placement(v)?, .None => GridPlacement.Auto }
+            end: match xnode.attr_view("grid-row-end") { .Some(v) => parse_grid_placement(v)?, .None => GridPlacement.Auto }
+        }
+        grid_column: Line {
+            start: match xnode.attr_view("grid-column-start") { .Some(v) => parse_grid_placement(v)?, .None => GridPlacement.Auto }
+            end: match xnode.attr_view("grid-column-end") { .Some(v) => parse_grid_placement(v)?, .None => GridPlacement.Auto }
+        }
+    }
+}
+
+priv fn build_xml_expectations(xnode: XmlNode, node_id: NodeId) -> OutputNode fails { CssParseError } {
+    let x_str: view str = match xnode.attr_view("x") { .Some(v) => v, .None => fail CssParseError { message: "missing x attr" } }
+    let y_str: view str = match xnode.attr_view("y") { .Some(v) => v, .None => fail CssParseError { message: "missing y attr" } }
+    let w_str: view str = match xnode.attr_view("width") { .Some(v) => v, .None => fail CssParseError { message: "missing width attr" } }
+    let h_str: view str = match xnode.attr_view("height") { .Some(v) => v, .None => fail CssParseError { message: "missing height attr" } }
+
+    let sw: Option<f32> = match xnode.attr_view("scroll_width") {
+        .Some(v) => (try parse_f32(v)).ok()
+        .None => .None
+    }
+    let sh: Option<f32> = match xnode.attr_view("scroll_height") {
+        .Some(v) => (try parse_f32(v)).ok()
+        .None => .None
+    }
+    let scroll_size: Option<Size<f32>> = match (sw, sh) {
+        (.Some(width), .Some(height)) => .Some(Size { width, height })
+        _ => .None
+    }
+
+    OutputNode {
+        node_id
+        location: Point { x: parse_f32(x_str)?, y: parse_f32(y_str)? }
+        size: Size { width: parse_f32(w_str)?, height: parse_f32(h_str)? }
+        scroll_size
+        resolved_rows: xnode.attr("resolved-rows")
+        resolved_columns: xnode.attr("resolved-columns")
+        children: []
+    }
+}
+
+priv fn construct_xml_tree(
+    input: XmlNode,
+    expected_x: XmlNode,
+    mut tree: TaffyTree<TestNodeContext>,
+    parent: Option<NodeId>,
+) -> OutputNode fails { CssParseError, TaffyError, std.Malformed } {
+    let style: Style = build_xml_style(input, mut tree.calc_pool)?
+    if input.first_element_child().is_some() {
+        let tnode: NodeId = tree.new_with_children(move style, [])?
+        let expected: OutputNode = build_xml_expectations(expected_x, tnode)?
+
+        if parent is .Some(p) {
+            tree.add_child(p, tnode)?
+        }
+
+        // Zip element children of `input` and `expected_x` (exact match to `tests/xml.rs`)
+        let in_kids = input.children()
+        let ex_kids = expected_x.children()
+        let ii: u64 = 0
+        let ei: u64 = 0
+        loop {
+            while ii < in_kids.len() && !in_kids[ii].is_element() {
+                ii += 1
+            }
+            while ei < ex_kids.len() && !ex_kids[ei].is_element() {
+                ei += 1
+            }
+            if ii >= in_kids.len() || ei >= ex_kids.len() {
+                break
+            }
+            let child_exp: OutputNode = construct_xml_tree(in_kids[ii], ex_kids[ei], mut tree, .Some(tnode))?
+            expected.children.push(move child_exp)
+            ii += 1
+            ei += 1
+        }
+        expected
+    } else {
+        let writing_mode: TestWritingMode = match input.attr_view("writing-mode") {
+            .Some(v) => TestWritingMode.parse(v)?
+            .None => TestWritingMode.default()
+        }
+        let tnode: NodeId = tree.new_leaf(move style)
+        if input.text_view() is .Some(raw_text) {
+            let trimmed: str = raw_text.trim()
+            tree.set_node_context(tnode, .Some(TestNodeContext.ahem_text(move trimmed, writing_mode)))?
+        }
+
+        if parent is .Some(p) {
+            tree.add_child(p, tnode)?
+        }
+
+        build_xml_expectations(expected_x, tnode)?
+    }
+}
+
+priv fn get_resolved_track_lists(tree: TaffyTree<TestNodeContext>, node_id: NodeId) -> (Option<str>, Option<str>) {
+    match tree.detailed_layout_info(node_id) {
+        .Grid(info) => {
+            let v = info.view()
+            (.Some(v.grid_template_rows(1.0)), .Some(v.grid_template_columns(1.0)))
+        }
+        .GridLanes(info) => {
+            let v = info.view()
+            (.Some(v.grid_template_rows(1.0)), .Some(v.grid_template_columns(1.0)))
+        }
+        .None => (.None, .None)
+    }
+}
+
+priv fn get_computed_expectations(tree: TaffyTree<TestNodeContext>, node_id: NodeId) -> OutputNode fails { TaffyError } {
+    let layout: Layout = tree.get_final_layout(node_id)
+    let scroll_size: Option<Size<f32>> = .Some(Size {
+        width: layout.scroll_width()
+        height: layout.scroll_height()
+    })
+    let track_lists = get_resolved_track_lists(tree, node_id)
+    let output = OutputNode {
+        node_id
+        location: layout.location
+        size: layout.size
+        scroll_size
+        resolved_rows: move track_lists.0
+        resolved_columns: move track_lists.1
+        children: []
+    }
+
+    let kids: Vec<NodeId> = tree.children(node_id)?
+    for child_id in kids {
+        output.children.push(get_computed_expectations(tree, child_id)?)
+    }
+    output
+}
+
+/// Run a single XML fixture from its raw XML source string.
+/// Returns `.None` on pass, or `.Some(XmlTestFailure)` with full diagnostics on failure.
+pub fn run_xml_fixture_str(fixture_name: str, raw_xml: str) -> Option<XmlTestFailure> {
+    let doc: XmlDoc = parse_xml(raw_xml) catch {
+        XmlError { message, pos } => {
+            return .Some(XmlTestFailure {
+                fixture: fixture_name.clone()
+                reason: "XML parse error at byte $pos: $message"
+            })
+        }
+    }
+    let root = doc.root_element()
+
+    let use_rounding: bool = match root.attr_view("use-rounding") {
+        .Some(v) => parse_bool(v) catch {
+            CssParseError { message } => {
+                return .Some(XmlTestFailure {
+                    fixture: fixture_name.clone()
+                    reason: "invalid use-rounding: $message"
+                })
+            }
+        }
+        .None => true
+    }
+
+    let .Some(viewport) = root.find_element_child("viewport") else {
+        return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "missing <viewport>" })
+    }
+    let .Some(input_el) = root.find_element_child("input") else {
+        return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "missing <input>" })
+    }
+    let .Some(exp_el) = root.find_element_child("expectations") else {
+        return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "missing <expectations>" })
+    }
+
+    let avail_w: AvailableSpace = match viewport.attr_view("width") {
+        .Some(v) => parse_available_space(v) catch {
+            CssParseError { message } => {
+                return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "viewport width: $message" })
+            }
+        }
+        .None => AvailableSpace.MaxContent
+    }
+    let avail_h: AvailableSpace = match viewport.attr_view("height") {
+        .Some(v) => parse_available_space(v) catch {
+            CssParseError { message } => {
+                return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "viewport height: $message" })
+            }
+        }
+        .None => AvailableSpace.MaxContent
+    }
+    let available_space: Size<AvailableSpace> = Size { width: avail_w, height: avail_h }
+
+    let .Some(input_root) = input_el.first_element_child() else {
+        return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "empty <input>" })
+    }
+    let .Some(exp_root) = exp_el.first_element_child() else {
+        return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "empty <expectations>" })
+    }
+
+    let tree: TaffyTree<TestNodeContext> = TaffyTree.new()
+    if use_rounding {
+        tree.enable_rounding()
+    } else {
+        tree.disable_rounding()
+    }
+
+    let expected_output: OutputNode = construct_xml_tree(input_root, exp_root, mut tree, .None) catch {
+        CssParseError { message } => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "style parse error: $message" })
+        }
+        TaffyError.InvalidInputNode(_) => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "TaffyError: InvalidInputNode" })
+        }
+        TaffyError.InvalidParentNode(_) => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "TaffyError: InvalidParentNode" })
+        }
+        TaffyError.InvalidChildNode(_) => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "TaffyError: InvalidChildNode" })
+        }
+        TaffyError.ChildIndexOutOfBounds { .. } => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "TaffyError: ChildIndexOutOfBounds" })
+        }
+        std.Malformed { at } => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "Malformed writing-mode at $at" })
+        }
+    }
+    let root_node_id: NodeId = expected_output.node_id
+
+    let evictions_before: u64 = tree.cache_mode_change_evictions
+    let compute_res = try tree.compute_layout_with_measure(
+        root_node_id,
+        available_space,
+        { inp, nid, mut ctx, st, pool => xml_test_measure_function(inp, nid, mut ctx, st, pool) },
+    )
+    if compute_res.is_err() {
+        return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "compute_layout_with_measure failed" })
+    }
+
+    if tree.cache_mode_change_evictions != evictions_before {
+        let delta: u64 = tree.cache_mode_change_evictions - evictions_before
+        return .Some(XmlTestFailure {
+            fixture: fixture_name.clone()
+            reason: "a node was laid out with more than one cache mode in a single layout pass ($delta evictions)"
+        })
+    }
+
+    let actual_output: OutputNode = get_computed_expectations(tree, root_node_id) catch {
+        TaffyError.InvalidInputNode(_) => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "get_computed_expectations failed" })
+        }
+        TaffyError.InvalidParentNode(_) => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "get_computed_expectations failed" })
+        }
+        TaffyError.InvalidChildNode(_) => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "get_computed_expectations failed" })
+        }
+        TaffyError.ChildIndexOutOfBounds { .. } => {
+            return .Some(XmlTestFailure { fixture: fixture_name.clone(), reason: "get_computed_expectations failed" })
+        }
+    }
+
+    if !expected_output.matches(actual_output) {
+        let exp_str: str = expected_output.format_tree()
+        let act_str: str = actual_output.format_tree()
+        let tree_str: str = tree.print_tree_to_str(root_node_id)
+        return .Some(XmlTestFailure {
+            fixture: fixture_name.clone()
+            reason: "layout mismatch\nEXPECTED:\n$exp_str\nACTUAL:\n$act_str\nTAFFY TREE:\n$tree_str"
+        })
+    }
+
+    .None
+}
+
+/// Run a single XML fixture from `tests/xml/<group>/<name>.xml`.
+pub fn run_xml_fixture_file(group: str, name: str) -> Option<XmlTestFailure> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fname: str = if name.ends_with(".xml") { name.clone() } else { "${name}.xml" }
+    let path: str = std.path.join(std.path.join("tests/xml", group), fname)
+    let raw: str = std.sys.Fs.read_text(path)?
+    run_xml_fixture_str("${group}/${fname}", raw)
+}
+
+/// Run every `.xml` fixture in `tests/xml/<group>/` and return a summary report.
+pub fn run_xml_group(group: str, max_reported_failures: u64) -> XmlGroupReport needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let group_dir: str = std.path.join("tests/xml", group)
+    let entries = std.sys.Fs.list(group_dir)?
+    let total: u64 = 0
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let first_failures: Vec<XmlTestFailure> = []
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    for e in entries {
+        if e.kind is .File && e.name.ends_with(".xml") {
+            let path: str = std.path.join(group_dir, e.name)
+            buf.clear()
+            std.sys.Fs.read_into(path, mut buf)?
+            let raw: str = buf.to_str()?
+            let fixture_id: str = "${group}/${e.name}"
+            total += 1
+            match run_xml_fixture_str(fixture_id, raw) {
+                .None => passed += 1
+                .Some(failure) => {
+                    failed += 1
+                    if first_failures.len() < max_reported_failures {
+                        first_failures.push(move failure)
+                    }
+                }
+            }
+        }
+    }
+
+    XmlGroupReport {
+        group: group.clone()
+        total
+        passed
+        failed
+        first_failures: move first_failures
+    }
+}
+
+/// Run an XML fixture group, print detailed diagnostics to stderr on any failure, and assert
+/// that all `expected_count` fixtures executed with 0 failures.
+pub fn assert_xml_group(group: str, expected_count: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let report: XmlGroupReport = run_xml_group(group, 5)?
+    let summary: str = ""
+    if report.failed > 0 {
+        summary = "XML group '$group': ${report.passed}/${report.total} passed, ${report.failed} failed"
+        std.sys.Stdio.eprintln(summary)
+        for f in report.first_failures {
+            std.sys.Stdio.eprintln("--- FAIL: ${f.fixture} ---")
+            std.sys.Stdio.eprintln(f.reason)
+        }
+        if !report.first_failures.is_empty() {
+            summary.push(" | first failure: ")
+            summary.push(report.first_failures[0].fixture)
+            summary.push(" -> ")
+            summary.push(report.first_failures[0].reason)
+        }
+    }
+    assert report.total == expected_count
+    assert summary == ""
+    assert report.failed == 0
+}

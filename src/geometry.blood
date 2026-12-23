@@ -1,0 +1,740 @@
+namespace taffy
+
+/// The simple absolute horizontal and vertical axis.
+@derive(Copy, Eq)
+pub enum AbsoluteAxis {
+    /// The horizontal axis
+    Horizontal
+    /// The vertical axis
+    Vertical
+}
+
+/// Returns the other variant of the enum.
+pub fn AbsoluteAxis.other_axis(axis: AbsoluteAxis) -> AbsoluteAxis {
+    match axis {
+        .Horizontal => .Vertical
+        .Vertical => .Horizontal
+    }
+}
+
+/// Convert an `AbsoluteAxis` into an `AbstractAxis` naively assuming that the Inline axis is Horizontal.
+pub fn AbsoluteAxis.as_abstract_naive(axis: AbsoluteAxis) -> AbstractAxis {
+    match axis {
+        .Horizontal => .Inline
+        .Vertical => .Block
+    }
+}
+
+/// The CSS abstract axis.
+@derive(Copy, Eq)
+pub enum AbstractAxis {
+    /// The axis in the inline dimension (horizontal in horizontal-tb writing mode).
+    Inline
+    /// The axis in the block dimension (vertical in horizontal-tb writing mode).
+    Block
+}
+
+/// Returns the other variant of the enum.
+pub fn AbstractAxis.other(axis: AbstractAxis) -> AbstractAxis {
+    match axis {
+        .Inline => .Block
+        .Block => .Inline
+    }
+}
+
+/// Convert an `AbstractAxis` into an `AbsoluteAxis` naively assuming that the Inline axis is Horizontal.
+pub fn AbstractAxis.as_abs_naive(axis: AbstractAxis) -> AbsoluteAxis {
+    match axis {
+        .Inline => .Horizontal
+        .Block => .Vertical
+    }
+}
+
+/// Container that holds an item in each absolute axis.
+@derive(Copy, Eq)
+pub struct InBothAbsAxis<T> {
+    pub horizontal: T
+    pub vertical: T
+}
+
+/// Get the contained item based on the `AbsoluteAxis` passed.
+pub fn InBothAbsAxis.get<T: std.Copy>(axes: InBothAbsAxis<T>, axis: AbsoluteAxis) -> T {
+    match axis {
+        .Horizontal => axes.horizontal
+        .Vertical => axes.vertical
+    }
+}
+
+/// Set the contained item based on the `AbsoluteAxis` passed.
+pub fn InBothAbsAxis.set<T>(mut axes: InBothAbsAxis<T>, axis: AbsoluteAxis, move value: T) {
+    match axis {
+        .Horizontal => { axes.horizontal = move value }
+        .Vertical => { axes.vertical = move value }
+    }
+}
+
+/// Map both axis values.
+pub fn InBothAbsAxis.map<T, R>(axes: InBothAbsAxis<T>, f: T -> R) -> InBothAbsAxis<R> {
+    InBothAbsAxis {
+        horizontal: f(axes.horizontal)
+        vertical: f(axes.vertical)
+    }
+}
+
+/// An abstract "line" representing any type that has a start and an end.
+@derive(Copy, Eq)
+pub struct Line<T> {
+    pub start: T
+    pub end: T
+}
+
+pub const LINE_TRUE: Line<bool> = Line { start: true, end: true }
+pub const LINE_FALSE: Line<bool> = Line { start: false, end: false }
+pub const LINE_ZERO_F32: Line<f32> = Line { start: 0.0, end: 0.0 }
+
+/// Applies the function `f` to both `start` and `end`.
+pub fn Line.map<T, R>(l: Line<T>, f: T -> R) -> Line<R> {
+    Line { start: f(l.start), end: f(l.end) }
+}
+
+/// Adds the `start` and `end` values together and returns the result.
+pub fn Line.sum(l: Line<f32>) -> f32 {
+    l.start + l.end
+}
+
+/// Returns a `Line<bool>` with both `start` and `end` set to `true`.
+pub fn Line.all_true() -> Line<bool> {
+    LINE_TRUE
+}
+
+/// Returns a `Line<bool>` with both `start` and `end` set to `false`.
+pub fn Line.all_false() -> Line<bool> {
+    LINE_FALSE
+}
+
+/// Returns a `Line<f32>` with both `start` and `end` set to `0.0`.
+pub fn Line.zero() -> Line<f32> {
+    LINE_ZERO_F32
+}
+
+/// The distances that a horizontal band of space is inset from the left and right edges of a
+/// container. Used for floats and block formatting contexts.
+@derive(Copy, Eq)
+pub struct FloatInsets {
+    pub left: f32
+    pub right: f32
+}
+
+pub const FLOAT_INSETS_ZERO: FloatInsets = FloatInsets { left: 0.0, right: 0.0 }
+
+/// Create a new `FloatInsets`.
+pub fn FloatInsets.new(left: f32, right: f32) -> FloatInsets {
+    FloatInsets { left, right }
+}
+
+/// Zero insets on both sides.
+pub fn FloatInsets.zero() -> FloatInsets {
+    FLOAT_INSETS_ZERO
+}
+
+/// The sum of the left and right insets.
+pub fn FloatInsets.sum(f: FloatInsets) -> f32 {
+    f.left + f.right
+}
+
+/// The larger of the two insets on each side.
+pub fn FloatInsets.max(a: FloatInsets, b: FloatInsets) -> FloatInsets {
+    FloatInsets { left: f32_max(a.left, b.left), right: f32_max(a.right, b.right) }
+}
+
+/// Component-wise addition of two `FloatInsets`.
+pub fn FloatInsets.add(a: FloatInsets, b: FloatInsets) -> FloatInsets {
+    FloatInsets { left: a.left + b.left, right: a.right + b.right }
+}
+
+/// Generic struct which holds a "min" value and a "max" value.
+@derive(Copy, Eq)
+pub struct MinMax<Min, Max> {
+    pub min: Min
+    pub max: Max
+}
+
+/// A 2-dimensional coordinate.
+@derive(Copy, Eq)
+pub struct Point<T> {
+    pub x: T
+    pub y: T
+}
+
+pub const POINT_ZERO: Point<f32> = Point { x: 0.0, y: 0.0 }
+pub const POINT_NONE: Point<Option<f32>> = Point { x: .None, y: .None }
+
+/// A `Point<f32>` with values `(0.0, 0.0)`.
+pub fn Point.zero() -> Point<f32> {
+    POINT_ZERO
+}
+
+/// A `Point<Option<f32>>` with values `(.None, .None)`.
+pub fn Point.none() -> Point<Option<f32>> {
+    POINT_NONE
+}
+
+/// Component-wise addition for `Point<f32>`.
+pub fn Point.add(a: Point<f32>, b: Point<f32>) -> Point<f32> {
+    Point { x: a.x + b.x, y: a.y + b.y }
+}
+
+/// Component-wise subtraction for `Point<f32>`.
+pub fn Point.sub(a: Point<f32>, b: Point<f32>) -> Point<f32> {
+    Point { x: a.x - b.x, y: a.y - b.y }
+}
+
+/// Component-wise multiplication for `Point<f32>`.
+pub fn Point.mul(a: Point<f32>, b: Point<f32>) -> Point<f32> {
+    Point { x: a.x * b.x, y: a.y * b.y }
+}
+
+/// Applies the function `f` to both `x` and `y`.
+pub fn Point.map<T, R>(p: Point<T>, f: T -> R) -> Point<R> {
+    Point { x: f(p.x), y: f(p.y) }
+}
+
+/// Gets the component in the specified abstract axis.
+pub fn Point.get<T>(move p: Point<T>, axis: AbstractAxis) -> T {
+    match axis {
+        .Inline => move p.x
+        .Block => move p.y
+    }
+}
+
+/// Gets the component in the specified absolute axis.
+pub fn Point.get_abs<T>(move p: Point<T>, axis: AbsoluteAxis) -> T {
+    match axis {
+        .Horizontal => move p.x
+        .Vertical => move p.y
+    }
+}
+
+/// Swap `x` and `y` components.
+pub fn Point.transpose<T>(move p: Point<T>) -> Point<T> {
+    Point { x: move p.y, y: move p.x }
+}
+
+/// Sets the component in the specified abstract axis.
+pub fn Point.set<T>(mut p: Point<T>, axis: AbstractAxis, move value: T) {
+    match axis {
+        .Inline => { p.x = move value }
+        .Block => { p.y = move value }
+    }
+}
+
+/// Gets the component in the main layout axis.
+pub fn Point.main<T>(move p: Point<T>, direction: FlexDirection) -> T {
+    if direction.is_row() { move p.x } else { move p.y }
+}
+
+/// Gets the component in the cross layout axis.
+pub fn Point.cross<T>(move p: Point<T>, direction: FlexDirection) -> T {
+    if direction.is_row() { move p.y } else { move p.x }
+}
+
+/// Convert `Point<T>` into `Size<T>`.
+pub fn Point.to_size<T>(move p: Point<T>) -> Size<T> {
+    Size { width: move p.x, height: move p.y }
+}
+
+/// The width and height of a `Rect`.
+@derive(Copy, Eq)
+pub struct Size<T> {
+    pub width: T
+    pub height: T
+}
+
+pub const SIZE_ZERO: Size<f32> = Size { width: 0.0, height: 0.0 }
+pub const SIZE_NONE: Size<Option<f32>> = Size { width: .None, height: .None }
+pub const SIZE_TRUE: Size<bool> = Size { width: true, height: true }
+pub const SIZE_FALSE: Size<bool> = Size { width: false, height: false }
+
+/// A `Size<f32>` with zero width and height.
+pub fn Size.zero() -> Size<f32> {
+    SIZE_ZERO
+}
+
+/// A `Size<Option<f32>>` with `.None` width and height.
+pub fn Size.none() -> Size<Option<f32>> {
+    SIZE_NONE
+}
+
+/// A `Size<Option<f32>>` with `.Some(width)` and `.Some(height)`.
+pub fn Size.new_opt(width: f32, height: f32) -> Size<Option<f32>> {
+    Size { width: .Some(width), height: .Some(height) }
+}
+
+/// Component-wise addition for `Size<f32>`.
+pub fn Size.add(a: Size<f32>, b: Size<f32>) -> Size<f32> {
+    Size { width: a.width + b.width, height: a.height + b.height }
+}
+
+/// Component-wise subtraction for `Size<f32>`.
+pub fn Size.sub(a: Size<f32>, b: Size<f32>) -> Size<f32> {
+    Size { width: a.width - b.width, height: a.height - b.height }
+}
+
+/// Component-wise multiplication for `Size<f32>`.
+pub fn Size.mul(a: Size<f32>, b: Size<f32>) -> Size<f32> {
+    Size { width: a.width * b.width, height: a.height * b.height }
+}
+
+/// Applies `f32_max` to each component separately.
+pub fn Size.f32_max(a: Size<f32>, b: Size<f32>) -> Size<f32> {
+    Size { width: taffy.f32_max(a.width, b.width), height: taffy.f32_max(a.height, b.height) }
+}
+
+/// Applies `f32_min` to each component separately.
+pub fn Size.f32_min(a: Size<f32>, b: Size<f32>) -> Size<f32> {
+    Size { width: taffy.f32_min(a.width, b.width), height: taffy.f32_min(a.height, b.height) }
+}
+
+/// Return true if both width and height are greater than `0.0`.
+pub fn Size.has_non_zero_area(s: Size<f32>) -> bool {
+    s.width > 0.0 && s.height > 0.0
+}
+
+/// Get either the width or height depending on the `AbsoluteAxis` passed in.
+pub fn Size.get_abs<T>(move s: Size<T>, axis: AbsoluteAxis) -> T {
+    match axis {
+        .Horizontal => move s.width
+        .Vertical => move s.height
+    }
+}
+
+/// Set either the width or height depending on the `AbsoluteAxis` passed in.
+pub fn Size.set_abs<T>(mut s: Size<T>, axis: AbsoluteAxis, move value: T) {
+    match axis {
+        .Horizontal => { s.width = move value }
+        .Vertical => { s.height = move value }
+    }
+}
+
+/// Return a new `Size<T>` with the given `AbsoluteAxis` replaced.
+pub fn Size.with_abs<T>(move s: Size<T>, axis: AbsoluteAxis, move value: T) -> Size<T> {
+    let out = move s
+    match axis {
+        .Horizontal => { out.width = move value }
+        .Vertical => { out.height = move value }
+    }
+    out
+}
+
+/// Swap the width and height components.
+pub fn Size.transpose<T>(move s: Size<T>) -> Size<T> {
+    Size { width: move s.height, height: move s.width }
+}
+
+/// Applies `f` to both width and height.
+pub fn Size.map<T, R>(s: Size<T>, f: T -> R) -> Size<R> {
+    Size { width: f(s.width), height: f(s.height) }
+}
+
+/// Applies `f` to the width.
+pub fn Size.map_width<T>(move s: Size<T>, f: T -> T) -> Size<T> {
+    let w = f(s.width)
+    Size { width: move w, height: move s.height }
+}
+
+/// Applies `f` to the height.
+pub fn Size.map_height<T>(move s: Size<T>, f: T -> T) -> Size<T> {
+    let h = f(s.height)
+    Size { width: move s.width, height: move h }
+}
+
+/// Applies `f` to both the width and height of `s` and `other`.
+pub fn Size.zip_map<T, U, R>(s: Size<T>, other: Size<U>, f: (T, U) -> R) -> Size<R> {
+    Size { width: f(s.width, other.width), height: f(s.height, other.height) }
+}
+
+/// Sets the extent of the main layout axis.
+pub fn Size.set_main<T>(mut s: Size<T>, direction: FlexDirection, move value: T) {
+    if direction.is_row() { s.width = move value } else { s.height = move value }
+}
+
+/// Sets the extent of the cross layout axis.
+pub fn Size.set_cross<T>(mut s: Size<T>, direction: FlexDirection, move value: T) {
+    if direction.is_row() { s.height = move value } else { s.width = move value }
+}
+
+/// Creates a new `Size<T>` with the main axis set to `value`.
+pub fn Size.with_main<T>(move s: Size<T>, direction: FlexDirection, move value: T) -> Size<T> {
+    let out = move s
+    if direction.is_row() { out.width = move value } else { out.height = move value }
+    out
+}
+
+/// Creates a new `Size<T>` with the cross axis set to `value`.
+pub fn Size.with_cross<T>(move s: Size<T>, direction: FlexDirection, move value: T) -> Size<T> {
+    let out = move s
+    if direction.is_row() { out.height = move value } else { out.width = move value }
+    out
+}
+
+/// Creates a new `Size<T>` with the main axis modified by `mapper`.
+pub fn Size.map_main<T>(move s: Size<T>, direction: FlexDirection, mapper: T -> T) -> Size<T> {
+    if direction.is_row() {
+        let w = mapper(s.width)
+        Size { width: move w, height: move s.height }
+    } else {
+        let h = mapper(s.height)
+        Size { width: move s.width, height: move h }
+    }
+}
+
+/// Creates a new `Size<T>` with the cross axis modified by `mapper`.
+pub fn Size.map_cross<T>(move s: Size<T>, direction: FlexDirection, mapper: T -> T) -> Size<T> {
+    if direction.is_row() {
+        let h = mapper(s.height)
+        Size { width: move s.width, height: move h }
+    } else {
+        let w = mapper(s.width)
+        Size { width: move w, height: move s.height }
+    }
+}
+
+/// Gets the extent of the main layout axis.
+pub fn Size.main<T>(move s: Size<T>, direction: FlexDirection) -> T {
+    if direction.is_row() { move s.width } else { move s.height }
+}
+
+/// Gets the extent of the cross layout axis.
+pub fn Size.cross<T>(move s: Size<T>, direction: FlexDirection) -> T {
+    if direction.is_row() { move s.height } else { move s.width }
+}
+
+/// Gets the extent of the specified abstract axis.
+pub fn Size.get<T>(move s: Size<T>, axis: AbstractAxis) -> T {
+    match axis {
+        .Inline => move s.width
+        .Block => move s.height
+    }
+}
+
+/// Sets the extent of the specified abstract axis.
+pub fn Size.set<T>(mut s: Size<T>, axis: AbstractAxis, move value: T) {
+    match axis {
+        .Inline => { s.width = move value }
+        .Block => { s.height = move value }
+    }
+}
+
+/// Creates a new `Size<T>` with the specified abstract axis set to `value`.
+pub fn Size.with<T>(move s: Size<T>, axis: AbstractAxis, move value: T) -> Size<T> {
+    let out = move s
+    match axis {
+        .Inline => { out.width = move value }
+        .Block => { out.height = move value }
+    }
+    out
+}
+
+/// Creates a new `Size<Option<f32>>` with either width or height set based on `direction`.
+pub fn Size.from_cross(direction: FlexDirection, value: Option<f32>) -> Size<Option<f32>> {
+    if direction.is_row() {
+        Size { width: .None, height: value }
+    } else {
+        Size { width: value, height: .None }
+    }
+}
+
+/// Applies `aspect_ratio` (width / height) to a `Size<Option<f32>>` when exactly one axis is `.Some`.
+pub fn Size.maybe_apply_aspect_ratio(s: Size<Option<f32>>, aspect_ratio: Option<f32>) -> Size<Option<f32>> {
+    match aspect_ratio {
+        .Some(ratio) => match (s.width, s.height) {
+            (.Some(w), .None) => Size { width: .Some(w), height: .Some(w / ratio) }
+            (.None, .Some(h)) => Size { width: .Some(h * ratio), height: .Some(h) }
+            _ => s
+        }
+        .None => s
+    }
+}
+
+/// Performs `Option.unwrap_or` on each component separately.
+pub fn Size.unwrap_or<T>(move s: Size<Option<T>>, move alt: Size<T>) -> Size<T> {
+    Size {
+        width: s.width.unwrap_or(move alt.width)
+        height: s.height.unwrap_or(move alt.height)
+    }
+}
+
+/// Performs `Option` fallback (`or`) on each component separately.
+pub fn Size.or<T>(move s: Size<Option<T>>, move alt: Size<Option<T>>) -> Size<Option<T>> {
+    Size {
+        width: opt_or(move s.width, move alt.width)
+        height: opt_or(move s.height, move alt.height)
+    }
+}
+
+/// Return true if both components are `.Some`.
+pub fn Size.both_axis_defined<T>(s: Size<Option<T>>) -> bool {
+    s.width.is_some() && s.height.is_some()
+}
+
+/// Alias for `both_axis_defined`.
+pub fn Size.is_defined<T>(s: Size<Option<T>>) -> bool {
+    s.width.is_some() && s.height.is_some()
+}
+
+/// Generates a `Size<Dimension>` using length values.
+pub fn Size.from_lengths(width: f32, height: f32) -> Size<Dimension> {
+    Size { width: Dimension.length(width), height: Dimension.length(height) }
+}
+
+/// Generates a `Size<Dimension>` using percentage values.
+pub fn Size.from_percent(width: f32, height: f32) -> Size<Dimension> {
+    Size { width: Dimension.percent(width), height: Dimension.percent(height) }
+}
+
+/// Generates a `Size<Dimension>` with `auto` for both axes.
+pub fn Size.auto_dim() -> Size<Dimension> {
+    Size { width: Dimension.auto(), height: Dimension.auto() }
+}
+
+/// Generates a `Size<LengthPercentageAuto>` with `auto` for both axes.
+pub fn Size.auto_lpa() -> Size<LengthPercentageAuto> {
+    Size { width: LengthPercentageAuto.auto(), height: LengthPercentageAuto.auto() }
+}
+
+/// Generates a `Size<LengthPercentage>` with `0.0` for both axes.
+pub fn Size.zero_lp() -> Size<LengthPercentage> {
+    Size { width: LengthPercentage.zero(), height: LengthPercentage.zero() }
+}
+
+/// Generates a `Size<AvailableSpace>` with `MaxContent` for both axes.
+pub fn Size.max_content_avail() -> Size<AvailableSpace> {
+    Size { width: .MaxContent, height: .MaxContent }
+}
+
+/// Generates a `Size<AvailableSpace>` with `MinContent` for both axes.
+pub fn Size.min_content_avail() -> Size<AvailableSpace> {
+    Size { width: .MinContent, height: .MinContent }
+}
+
+/// Convert `Size<AvailableSpace>` into `Size<Option<f32>>`.
+pub fn Size.into_options(s: Size<AvailableSpace>) -> Size<Option<f32>> {
+    Size { width: s.width.into_option(), height: s.height.into_option() }
+}
+
+/// If passed component is `.Some`, replace with `AvailableSpace.Definite`, else keep `s`.
+pub fn Size.maybe_set(s: Size<AvailableSpace>, value: Size<Option<f32>>) -> Size<AvailableSpace> {
+    Size { width: s.width.maybe_set(value.width), height: s.height.maybe_set(value.height) }
+}
+
+/// An axis-aligned UI rectangle.
+@derive(Copy, Eq)
+pub struct Rect<T> {
+    pub left: T
+    pub right: T
+    pub top: T
+    pub bottom: T
+}
+
+pub const RECT_ZERO: Rect<f32> = Rect { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }
+pub const RECT_NONE: Rect<Option<f32>> = Rect { left: .None, right: .None, top: .None, bottom: .None }
+
+/// Creates a new `Rect<f32>` with `0.0` as all parameters.
+pub fn Rect.zero() -> Rect<f32> {
+    RECT_ZERO
+}
+
+/// Creates a `Rect<Option<f32>>` with `.None` as all parameters.
+pub fn Rect.none() -> Rect<Option<f32>> {
+    RECT_NONE
+}
+
+/// Creates a new `Rect<f32>`.
+pub fn Rect.new(start: f32, end: f32, top: f32, bottom: f32) -> Rect<f32> {
+    Rect { left: start, right: end, top, bottom }
+}
+
+/// Component-wise addition for `Rect<f32>`.
+pub fn Rect.add(a: Rect<f32>, b: Rect<f32>) -> Rect<f32> {
+    Rect {
+        left: a.left + b.left
+        right: a.right + b.right
+        top: a.top + b.top
+        bottom: a.bottom + b.bottom
+    }
+}
+
+/// Component-wise subtraction for `Rect<f32>`.
+pub fn Rect.sub(a: Rect<f32>, b: Rect<f32>) -> Rect<f32> {
+    Rect {
+        left: a.left - b.left
+        right: a.right - b.right
+        top: a.top - b.top
+        bottom: a.bottom - b.bottom
+    }
+}
+
+/// Component-wise multiplication for `Rect<f32>`.
+pub fn Rect.mul(a: Rect<f32>, b: Rect<f32>) -> Rect<f32> {
+    Rect {
+        left: a.left * b.left
+        right: a.right * b.right
+        top: a.top * b.top
+        bottom: a.bottom * b.bottom
+    }
+}
+
+/// Returns the smallest rectangle that contains both `a` and `b`.
+pub fn Rect.union(a: Rect<f32>, b: Rect<f32>) -> Rect<f32> {
+    Rect {
+        left: f32_min(a.left, b.left)
+        right: f32_max(a.right, b.right)
+        top: f32_min(a.top, b.top)
+        bottom: f32_max(a.bottom, b.bottom)
+    }
+}
+
+/// Swap the horizontal and vertical sides (`left <-> top`, `right <-> bottom`).
+pub fn Rect.transpose<T>(move r: Rect<T>) -> Rect<T> {
+    Rect { left: move r.top, right: move r.bottom, top: move r.left, bottom: move r.right }
+}
+
+/// Applies `f` to all four sides of the rect, pairing left/right with `size.width`
+/// and top/bottom with `size.height`.
+pub fn Rect.zip_size<T, U: std.Copy, R>(r: Rect<T>, size: Size<U>, f: (T, U) -> R) -> Rect<R> {
+    Rect {
+        left: f(r.left, size.width)
+        right: f(r.right, size.width)
+        top: f(r.top, size.height)
+        bottom: f(r.bottom, size.height)
+    }
+}
+
+/// Applies `f` to `left`, `right`, `top`, and `bottom`.
+pub fn Rect.map<T, R>(r: Rect<T>, f: T -> R) -> Rect<R> {
+    Rect {
+        left: f(r.left)
+        right: f(r.right)
+        top: f(r.top)
+        bottom: f(r.bottom)
+    }
+}
+
+/// Returns a `Line<T>` representing the `left` and `right` sides.
+pub fn Rect.horizontal_components<T>(move r: Rect<T>) -> Line<T> {
+    Line { start: move r.left, end: move r.right }
+}
+
+/// Returns a `Line<T>` representing the `top` and `bottom` sides.
+pub fn Rect.vertical_components<T>(move r: Rect<T>) -> Line<T> {
+    Line { start: move r.top, end: move r.bottom }
+}
+
+/// The sum of `left` and `right`.
+pub fn Rect.horizontal_axis_sum(r: Rect<f32>) -> f32 {
+    r.left + r.right
+}
+
+/// The sum of `top` and `bottom`.
+pub fn Rect.vertical_axis_sum(r: Rect<f32>) -> f32 {
+    r.top + r.bottom
+}
+
+/// Both `horizontal_axis_sum` and `vertical_axis_sum` as a `Size<f32>`.
+pub fn Rect.sum_axes(r: Rect<f32>) -> Size<f32> {
+    Size { width: r.left + r.right, height: r.top + r.bottom }
+}
+
+/// The sum of the two sides representing the given `AbsoluteAxis`.
+pub fn Rect.grid_axis_sum(r: Rect<f32>, axis: AbsoluteAxis) -> f32 {
+    match axis {
+        .Horizontal => r.left + r.right
+        .Vertical => r.top + r.bottom
+    }
+}
+
+/// The sum of the two sides representing the main axis.
+pub fn Rect.main_axis_sum(r: Rect<f32>, direction: FlexDirection) -> f32 {
+    if direction.is_row() { r.left + r.right } else { r.top + r.bottom }
+}
+
+/// The sum of the two sides representing the cross axis.
+pub fn Rect.cross_axis_sum(r: Rect<f32>, direction: FlexDirection) -> f32 {
+    if direction.is_row() { r.top + r.bottom } else { r.left + r.right }
+}
+
+/// The `left` or `top` value from the perspective of the main layout axis.
+pub fn Rect.main_start<T: std.Copy>(r: Rect<T>, direction: FlexDirection) -> T {
+    if direction.is_row() { r.left } else { r.top }
+}
+
+/// The `right` or `bottom` value from the perspective of the main layout axis.
+pub fn Rect.main_end<T: std.Copy>(r: Rect<T>, direction: FlexDirection) -> T {
+    if direction.is_row() { r.right } else { r.bottom }
+}
+
+/// The `top` or `left` value from the perspective of the cross layout axis.
+pub fn Rect.cross_start<T: std.Copy>(r: Rect<T>, direction: FlexDirection) -> T {
+    if direction.is_row() { r.top } else { r.left }
+}
+
+/// The `bottom` or `right` value from the perspective of the cross layout axis.
+pub fn Rect.cross_end<T: std.Copy>(r: Rect<T>, direction: FlexDirection) -> T {
+    if direction.is_row() { r.bottom } else { r.right }
+}
+
+/// Create a `Rect<Dimension>` from four length values.
+pub fn Rect.from_length_dim(start: f32, end: f32, top: f32, bottom: f32) -> Rect<Dimension> {
+    Rect {
+        left: Dimension.length(start)
+        right: Dimension.length(end)
+        top: Dimension.length(top)
+        bottom: Dimension.length(bottom)
+    }
+}
+
+/// Create a `Rect<Dimension>` from four percentage values.
+pub fn Rect.from_percent_dim(start: f32, end: f32, top: f32, bottom: f32) -> Rect<Dimension> {
+    Rect {
+        left: Dimension.percent(start)
+        right: Dimension.percent(end)
+        top: Dimension.percent(top)
+        bottom: Dimension.percent(bottom)
+    }
+}
+
+/// Create a `Rect<Dimension>` with all sides `auto`.
+pub fn Rect.auto_dim() -> Rect<Dimension> {
+    let a = Dimension.auto()
+    Rect { left: a, right: a, top: a, bottom: a }
+}
+
+/// Create a `Rect<LengthPercentageAuto>` with all sides `auto`.
+pub fn Rect.auto_lpa() -> Rect<LengthPercentageAuto> {
+    let a = LengthPercentageAuto.auto()
+    Rect { left: a, right: a, top: a, bottom: a }
+}
+
+/// Create a `Rect<LengthPercentageAuto>` with all sides `0.0`.
+pub fn Rect.zero_lpa() -> Rect<LengthPercentageAuto> {
+    let z = LengthPercentageAuto.zero()
+    Rect { left: z, right: z, top: z, bottom: z }
+}
+
+/// Create a `Rect<LengthPercentage>` with all sides `0.0`.
+pub fn Rect.zero_lp() -> Rect<LengthPercentage> {
+    let z = LengthPercentage.zero()
+    Rect { left: z, right: z, top: z, bottom: z }
+}
+
+/// Create a `Rect<LengthPercentage>` with all sides set to `val` px.
+pub fn Rect.length_lp(val: f32) -> Rect<LengthPercentage> {
+    let v = LengthPercentage.length(val)
+    Rect { left: v, right: v, top: v, bottom: v }
+}
+
+/// Create a `Rect<LengthPercentageAuto>` with all sides set to `val` px.
+pub fn Rect.length_lpa(val: f32) -> Rect<LengthPercentageAuto> {
+    let v = LengthPercentageAuto.length(val)
+    Rect { left: v, right: v, top: v, bottom: v }
+}

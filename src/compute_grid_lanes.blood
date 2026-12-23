@@ -1,0 +1,2116 @@
+namespace taffy
+
+// ---------------------------------------------------------------------------
+// CSS Grid Lanes (Masonry) Layout Algorithm (exact port of grid/lanes.rs)
+// https://drafts.csswg.org/css-grid-3/
+// ---------------------------------------------------------------------------
+
+/// Where an item ended up in the grid axis and the stacking axis.
+@derive(Copy, Eq)
+priv struct LanePlacement {
+    /// Index of the item's first grid-axis track.
+    pub start_track: u64
+    /// Number of grid-axis tracks spanned.
+    pub span: u64
+    /// Stacking-axis offset of the item's margin box from the container's content box start.
+    pub position: f32
+    /// Stacking-axis size of the item's margin box (floored at zero).
+    pub outer_size: f32
+    /// Free space after the item's margin box and gutter, up to the next item in every spanned track
+    /// or the content box end (infinite until known).
+    pub alignment_space: f32
+}
+
+/// A skipped space in a track and the item placed directly before it, which may align into it.
+@derive(Copy, Eq)
+priv struct Opening {
+    /// Stacking-axis range of the skipped space.
+    pub range: Line<f32>
+    /// Index of the item placed directly before the space, if placed by normal placement or backfilling.
+    pub item_above: Option<u64>
+    /// Index of the next skipped space in the track that is larger than this one (if any).
+    pub next_larger: Option<u64>
+}
+
+/// Stacking-axis size of a skipped space.
+priv fn Opening.size(o: Opening) -> f32 {
+    o.range.end - o.range.start
+}
+
+/// Outcome of carving a backfilled item out of a track's openings.
+@derive(Copy, Eq)
+priv enum OccupyOutcome {
+    /// Carved out of a bounded skipped space.
+    Skipped {
+        item_above: Option<u64>
+        below_end: Option<f32>
+    }
+    /// Carved out of the track's open end.
+    OpenEnd {
+        item_above: Option<u64>
+    }
+}
+
+/// A span of tracks has no position before `position` at which an item of size `extent` or larger
+/// fits into an opening of every track.
+@derive(Copy, Eq)
+priv struct SearchBound {
+    pub span: u64
+    pub extent: f32
+    pub position: f32
+}
+
+/// Per-track stacking-axis placement state.
+priv struct TrackState {
+    /// Start of the open end of the track (the track's running position).
+    pub running_position: f32
+    /// The item placed last in the track before the open end.
+    pub last_item: Option<u64>
+    /// Bounded skipped spaces, in stacking-axis order (populated only when `dense` packing is on).
+    pub skipped: Vec<Opening>
+    /// Indexes of the skipped spaces that have no larger one after them, in stacking-axis order.
+    pub largest_skipped: Vec<u64>
+    /// How far dense packing has searched the spans that start at this track.
+    pub search_bounds: Vec<SearchBound>
+}
+
+priv fn TrackState.new() -> TrackState {
+    TrackState {
+        running_position: 0.0
+        last_item: .None
+        skipped: []
+        largest_skipped: []
+        search_bounds: []
+    }
+}
+
+/// First index in `skipped` where `!(opening.range.end < threshold)`.
+priv fn skipped_partition_point(skipped: [Opening], threshold: f32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = skipped.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if skipped[mid].range.end < threshold {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// The lowest position at or after `position` at which an item of size `extent` fits into one of
+/// the track's openings, and whether that opening is a skipped space (rather than the open end).
+priv fn TrackState.first_fit(ts: TrackState, position: f32, extent: f32) -> (f32, bool) {
+    let index = skipped_partition_point(ts.skipped.view_of(), position)
+    while index < ts.skipped.len() {
+        let opening = ts.skipped[index]
+        let start = f32_max(opening.range.start, position)
+        if opening.range.end - start >= extent {
+            return (start, true)
+        }
+        // A space that is large enough but begins before `position` says nothing about the ones after it.
+        if opening.size() >= extent {
+            index += 1
+        } else if opening.next_larger is .Some(next_larger) {
+            index = next_larger
+        } else {
+            break
+        }
+    }
+    (f32_max(ts.running_position, position), false)
+}
+
+/// Point the skipped spaces before `index` that have no larger one after them at `index`,
+/// if it is larger than them.
+priv fn TrackState.link_skipped(mut ts: TrackState, index: u64) {
+    let size = ts.skipped[index].size()
+    ts.skipped[index].next_larger = .None
+    while ts.largest_skipped.len() > 0 {
+        let last_idx = ts.largest_skipped.len() - 1
+        let smaller = ts.largest_skipped[last_idx]
+        if ts.skipped[smaller].size() < size {
+            ts.skipped[smaller].next_larger = .Some(index)
+            ts.largest_skipped.truncate(last_idx)
+        } else {
+            break
+        }
+    }
+    ts.largest_skipped.push(index)
+}
+
+/// Record a skipped space that comes after all of the others.
+priv fn TrackState.push_skipped(mut ts: TrackState, range: Line<f32>, item_above: Option<u64>) {
+    ts.skipped.push(Opening { range, item_above, next_larger: .None })
+    let last = ts.skipped.len() - 1
+    ts.link_skipped(last)
+}
+
+/// Point each skipped space at the next larger one. Must be called whenever `skipped` changes
+/// other than by appending to it.
+priv fn TrackState.relink_skipped(mut ts: TrackState) {
+    ts.largest_skipped.clear()
+    for index in 0..ts.skipped.len() {
+        ts.link_skipped(index)
+    }
+}
+
+/// Record the skipped space between the track's running position and `position` (if any) when
+/// `dense` is on, advance the track's running position, and return the previous item placed at
+/// the open end.
+priv fn TrackState.place(
+    mut ts: TrackState,
+    position: f32,
+    new_running_position: f32,
+    item: u64,
+    dense: bool,
+) -> Option<u64> {
+    let previous = ts.last_item
+    if dense && ts.running_position < position {
+        ts.push_skipped(Line { start: ts.running_position, end: position }, previous)
+    }
+    ts.running_position = new_running_position
+    ts.last_item = .Some(item)
+    previous
+}
+
+/// Carve the range `start..start + extent` of `item` out of the opening that contains it.
+priv fn TrackState.occupy(mut ts: TrackState, start: f32, extent: f32, item: u64) -> OccupyOutcome {
+    let end = start + extent
+    let index = skipped_partition_point(ts.skipped.view_of(), end)
+    if index < ts.skipped.len() && ts.skipped[index].range.start <= start {
+        let opening = ts.skipped[index]
+        let below_end: Option<f32> = if end < opening.range.end { .Some(opening.range.end) } else { .None }
+        if opening.range.start < start {
+            ts.skipped[index].range.end = start
+            if below_end is .Some(b_end) {
+                let range = Line { start: end, end: b_end }
+                try {
+                    ts.skipped.insert_copy(index + 1, Opening { range, item_above: .Some(item), next_larger: .None })?
+                } catch {
+                    std.NotFound => { assert false }
+                }
+            }
+        } else if below_end.is_some() {
+            ts.skipped[index].range.start = end
+            ts.skipped[index].item_above = .Some(item)
+        } else {
+            let _ = ts.skipped.try_remove(index)
+        }
+        ts.relink_skipped()
+        .Skipped { item_above: opening.item_above, below_end }
+    } else {
+        let previous = ts.last_item
+        assert ts.running_position <= start
+        if ts.running_position < start {
+            ts.push_skipped(Line { start: ts.running_position, end: start }, previous)
+        }
+        ts.running_position = end
+        ts.last_item = .Some(item)
+        .OpenEnd { item_above: previous }
+    }
+}
+
+/// Largest running position among the tracks `start..start + span`.
+priv fn max_running_position(tracks: [TrackState], start: u64, span: u64) -> f32 {
+    let best: f32 = 0.0
+    for i in start..(start + span) {
+        best = f32_max(best, tracks[i].running_position)
+    }
+    best
+}
+
+/// Collect into `positions` each start line whose `span` tracks are all uncollapsed, along with
+/// the largest running position among those tracks.
+priv fn uncollapsed_span_positions(
+    tracks: [TrackState],
+    grid_axis_tracks: [GridTrack],
+    span: u64,
+    mut positions: Vec<(u64, f32)>,
+    mut window: Vec<u64>,
+) {
+    positions.clear()
+    window.clear()
+    let window_start: u64 = 0
+    let collapsed_count: u64 = 0
+    for index in 0..tracks.len() {
+        let track_rp = tracks[index].running_position
+        while window.len() > window_start && tracks[window[window.len() - 1]].running_position <= track_rp {
+            window.truncate(window.len() - 1)
+        }
+        window.push(index)
+        if grid_axis_tracks[2 * index + 1].is_collapsed {
+            collapsed_count += 1
+        }
+        if index + 1 < span {
+            continue
+        }
+        let start = index + 1 - span
+        if window[window_start] < start {
+            window_start += 1
+        }
+        if collapsed_count == 0 {
+            positions.push((start, f32_max(0.0, tracks[window[window_start]].running_position)))
+        }
+        if grid_axis_tracks[2 * start + 1].is_collapsed {
+            collapsed_count -= 1
+        }
+    }
+}
+
+/// The total base size of the `span` tracks starting at `start` (gutters included inside the span).
+priv fn spanned_track_size(grid_axis_tracks: [GridTrack], start: u64, span: u64) -> f32 {
+    let sum: f32 = 0.0
+    let lo = 2 * start + 1
+    let hi = 2 * (start + span)
+    for i in lo..hi {
+        sum += grid_axis_tracks[i].base_size
+    }
+    sum
+}
+
+/// The physical extent of the grid area covering the `span` aligned grid-axis tracks starting at `start`.
+priv fn grid_axis_area(grid_axis_tracks: [GridTrack], start: u64, span: u64, reversed: bool) -> Line<f32> {
+    let start_index = 2 * start
+    let end_index = 2 * (start + span)
+    if reversed {
+        Line { start: grid_axis_tracks[end_index - 1].offset, end: grid_axis_tracks[start_index].offset }
+    } else {
+        Line { start: grid_axis_tracks[start_index + 1].offset, end: grid_axis_tracks[end_index].offset }
+    }
+}
+
+/// Whether the size that an item contributes to a horizontal stacking axis depends on the container's width.
+priv fn inline_size_uses_percentage(item: GridItem) -> bool {
+    item.size.width.into_raw().uses_percentage()
+        || item.min_size.width.into_raw().uses_percentage()
+        || item.max_size.width.into_raw().uses_percentage()
+        || item.margin.left.into_raw().uses_percentage()
+        || item.margin.right.into_raw().uses_percentage()
+        || item.margin.top.into_raw().uses_percentage()
+        || item.margin.bottom.into_raw().uses_percentage()
+        || item.padding.left.into_raw().uses_percentage()
+        || item.padding.right.into_raw().uses_percentage()
+        || item.padding.top.into_raw().uses_percentage()
+        || item.padding.bottom.into_raw().uses_percentage()
+}
+
+/// Point an auto-placed item at the `span` grid-axis tracks starting at `start`.
+priv fn set_item_grid_axis_lines(
+    mut item: GridItem,
+    grid_axis: AbstractAxis,
+    grid_axis_counts: TrackCounts,
+    start: u64,
+    span: u64,
+) {
+    let lines = Line {
+        start: grid_axis_counts.track_to_prev_oz_line(start.to_u16())
+        end: grid_axis_counts.track_to_prev_oz_line((start + span).to_u16())
+    }
+    let indexes = Line { start: (2 * start).to_u16(), end: (2 * (start + span)).to_u16() }
+    match grid_axis {
+        .Inline => {
+            item.column = lines
+            item.column_indexes = indexes
+        }
+        .Block => {
+            item.row = lines
+            item.row_indexes = indexes
+        }
+    }
+}
+
+/// The lowest stacking-axis position, no further than `max_position`, at which an item of size
+/// `extent` fits into an opening of every track in `start_track..start_track + span`.
+priv fn lowest_opening_in_span(
+    mut tracks: Vec<TrackState>,
+    start_track: u64,
+    span: u64,
+    extent: f32,
+    max_position: f32,
+) -> Option<f32> {
+    let bound_index: Option<u64> = tracks[start_track].search_bounds.find_index { b => b.span == span }
+    let bound: Option<SearchBound> = match bound_index {
+        .Some(idx) => .Some(tracks[start_track].search_bounds[idx])
+        .None => .None
+    }
+    let start_pos: f32 = match bound {
+        .Some(b) if b.extent <= extent => b.position
+        _ => 0.0
+    }
+
+    let position: f32 = start_pos
+    let result: Option<f32> = loop {
+        let next_position = position
+        let in_skipped_space = false
+        for offset in 0..span {
+            let (fit_position, is_skipped_space) = tracks[start_track + offset].first_fit(next_position, extent)
+            next_position = fit_position
+            if is_skipped_space {
+                in_skipped_space = true
+            }
+        }
+        let is_settled = next_position == position
+        position = next_position
+        if position > max_position {
+            break .None
+        }
+        if is_settled {
+            break if in_skipped_space { .Some(position) } else { .None }
+        }
+    }
+
+    let should_update = position > start_pos || match bound {
+        .None => true
+        .Some(b) => extent < b.extent
+    }
+    if should_update {
+        let new_bound = SearchBound { span, extent, position }
+        match bound_index {
+            .Some(idx) => { tracks[start_track].search_bounds[idx] = new_bound }
+            .None => { tracks[start_track].search_bounds.push(new_bound) }
+        }
+    }
+    result
+}
+
+/// Step 4 of <https://drafts.csswg.org/css-grid-3/#grid-lanes-layout-algorithm>:
+/// the highest skipped space the item fits into whose tracks have the same total size as its
+/// normal placement, preferring the start-most of those within the tie threshold.
+priv fn find_dense_placement(
+    mut tracks: Vec<TrackState>,
+    grid_axis_tracks: [GridTrack],
+    normal_start: u64,
+    span: u64,
+    is_definite: bool,
+    extent: f32,
+    normal_position: f32,
+    tie_threshold: f32,
+    mut openings: Vec<(u64, f32)>,
+) -> Option<(u64, f32)> {
+    let normal_track_size = spanned_track_size(grid_axis_tracks, normal_start, span)
+    let lo_start: u64 = if is_definite { normal_start } else { 0 }
+    let hi_start: u64 = if is_definite { normal_start } else { tracks.len() - span }
+
+    openings.clear()
+    for start in lo_start..=hi_start {
+        if !is_definite {
+            let any_collapsed = for t in start..(start + span) {
+                if grid_axis_tracks[2 * t + 1].is_collapsed {
+                    break true
+                }
+            } else {
+                false
+            }
+            if any_collapsed {
+                continue
+            }
+        }
+        if spanned_track_size(grid_axis_tracks, start, span) != normal_track_size {
+            continue
+        }
+        if lowest_opening_in_span(mut tracks, start, span, extent, normal_position) is .Some(pos) {
+            openings.push((start, pos))
+        }
+    }
+
+    let highest: f32 = std.f32.INFINITY
+    for i in 0..openings.len() {
+        highest = f32_min(highest, openings[i].1)
+    }
+    for i in 0..openings.len() {
+        let (start, position) = openings[i]
+        if position <= highest + tie_threshold
+            && (position < normal_position || (position == normal_position && start < normal_start))
+        {
+            return .Some((start, position))
+        }
+    }
+    .None
+}
+
+/// An item placed at `position` bounds the stacking-axis alignment container of the item placed before it.
+priv fn close_alignment_space(
+    mut lane_placements: Vec<LanePlacement>,
+    previous: Option<u64>,
+    position: f32,
+    stacking_gap: f32,
+) {
+    if previous is .Some(prev_idx) {
+        let prev = lane_placements[prev_idx]
+        let space = position - stacking_gap - (prev.position + prev.outer_size)
+        lane_placements[prev_idx].alignment_space = f32_min(prev.alignment_space, space)
+    }
+}
+
+/// Measure the first baseline of each item that is baseline-aligned in the block axis, as the
+/// distance from the top of its margin box. Items without a baseline use their bottom border edge.
+priv fn measure_margin_box_baselines<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    items: [GridItem],
+    inner_node_size: Size<Option<f32>>,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> Vec<Option<f32>> {
+    let baselines: Vec<Option<f32>> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        if items[i].participates_in_baseline_alignment() {
+            let item_node = items[i].node
+            let item_overflow_y = items[i].overflow.y
+            let item_margin_top = items[i].margin.top
+            let output = tree.perform_child_layout(
+                item_node,
+                SIZE_NONE,
+                inner_node_size,
+                Size.max_content_avail(),
+                .InherentSize,
+                LINE_FALSE,
+                measure,
+            )
+            let height = output.size.height
+            let base = child_first_baseline(output.baselines.first, height, item_overflow_y) ?? height
+            let margin_top = item_margin_top.resolve_or_zero(inner_node_size.width, { val, basis => tree.calc(val, basis) })
+            baselines.push(.Some(base + margin_top))
+        } else {
+            baselines.push(.None)
+        }
+    }
+    baselines
+}
+
+/// Shim the baseline-aligned items so that the baselines of those starting in the same track line up.
+priv fn shim_baseline_aligned_items(
+    mut items: Vec<GridItem>,
+    margin_box_baselines: [Option<f32>],
+    track_count: u64,
+    start_track: (GridItem, u64) -> Option<u64>,
+) {
+    let unplaced_baseline: f32 = std.f32.NEG_INFINITY
+    let track_baselines: Vec<f32> = Vec.filled(track_count, std.f32.NEG_INFINITY)
+    for index in 0..margin_box_baselines.len() {
+        let .Some(baseline) = margin_box_baselines[index] else { continue }
+        match start_track(items[index], index) {
+            .Some(track) => {
+                track_baselines[track] = f32_max(track_baselines[track], baseline)
+            }
+            .None => {
+                unplaced_baseline = f32_max(unplaced_baseline, baseline)
+            }
+        }
+    }
+    let any_track_baseline: f32 = unplaced_baseline
+    for t in 0..track_baselines.len() {
+        any_track_baseline = f32_max(any_track_baseline, track_baselines[t])
+    }
+    for index in 0..margin_box_baselines.len() {
+        let .Some(baseline) = margin_box_baselines[index] else { continue }
+        let group_baseline: f32 = match start_track(items[index], index) {
+            .Some(track) => f32_max(track_baselines[track], unplaced_baseline)
+            .None => any_track_baseline
+        }
+        items[index].baseline_shim = group_baseline - baseline
+        items[index].known_dimensions_cache = .None
+    }
+}
+
+/// Exchange the first `count` items starting at `offset` with the last `count` items of `items`,
+/// keeping the order within each of the two runs.
+priv fn swap_leading_and_trailing_items(mut items: Vec<GridItem>, offset: u64, count: u64) {
+    if count == 0 {
+        return
+    }
+    let tail_start = items.len() - count
+    for i in 0..count {
+        items.swap(offset + i, tail_start + i)
+    }
+}
+
+/// Reverse `v[start..end]` in place.
+priv fn reverse_range<T>(mut v: Vec<T>, start: u64, end: u64) {
+    if end <= start + 1 {
+        return
+    }
+    let lo = start
+    let hi = end - 1
+    while lo < hi {
+        v.swap(lo, hi)
+        lo += 1
+        hi -= 1
+    }
+}
+
+/// Rotate `v[offset..]` left by `mid_rel` elements in place.
+priv fn rotate_left_from<T>(mut v: Vec<T>, offset: u64, mid_rel: u64) {
+    let total = v.len() - offset
+    if mid_rel == 0 || mid_rel >= total {
+        return
+    }
+    reverse_range(mut v, offset, offset + mid_rel)
+    reverse_range(mut v, offset + mid_rel, v.len())
+    reverse_range(mut v, offset, v.len())
+}
+
+/// Aggregated content-based automatic minimum for a span group before the fixed-track limit clamp.
+@derive(Copy, Eq)
+priv struct ContentMinimum {
+    pub outer_contribution: f32
+    pub outer_floor: f32
+}
+
+/// The largest grid-axis size contributions (margins included) of the auto-placed items sharing a span.
+@derive(Copy, Eq)
+priv struct ItemGroup {
+    pub node: NodeId
+    pub span: u16
+    pub min_content: f32
+    pub max_content: f32
+    pub explicit_minimum: f32
+    pub content_minimum: Option<ContentMinimum>
+}
+
+/// Resolve the group's automatic minimum contribution for a virtual item spanning `item`'s tracks
+/// under the current `inner_node_size`.
+priv fn ItemGroup.resolve_minimum<Ctx: std.Storable>(
+    g: ItemGroup,
+    tree: TaffyTree<Ctx>,
+    item: GridItem,
+    grid_axis: AbstractAxis,
+    grid_axis_tracks: [GridTrack],
+    inner_node_size: Size<Option<f32>>,
+) -> f32 {
+    let r = item.track_range_excluding_lines(grid_axis)
+    let axis_inner = inner_node_size.get(grid_axis)
+    let spans_auto_min_track = false
+    let spans_fr_track = false
+    for i in r.start..r.end {
+        let track = grid_axis_tracks[i]
+        if track.min_track_sizing_function.behaves_as_auto(axis_inner) {
+            spans_auto_min_track = true
+        }
+        if track.max_track_sizing_function.is_fr() {
+            spans_fr_track = true
+        }
+    }
+    let use_content_based_minimum = spans_auto_min_track && ((r.end - r.start) == 1 || !spans_fr_track)
+    match g.content_minimum {
+        .Some(cm) if use_content_based_minimum => {
+            let limit = item.spanned_fixed_track_limit(
+                grid_axis,
+                grid_axis_tracks,
+                axis_inner,
+                { val, basis => tree.calc(val, basis) },
+            )
+            let clamped = match limit {
+                .Some(lim) => f32_min(cm.outer_contribution, f32_max(lim, cm.outer_floor))
+                .None => cm.outer_contribution
+            }
+            f32_max(g.explicit_minimum, clamped)
+        }
+        _ => g.explicit_minimum
+    }
+}
+
+/// Synthesize the group's virtual item for the grid-axis tracks `grid_axis_lines`.
+priv fn ItemGroup.virtual_item<Ctx: std.Storable>(
+    g: ItemGroup,
+    tree: TaffyTree<Ctx>,
+    grid_axis: AbstractAxis,
+    grid_axis_tracks: [GridTrack],
+    grid_axis_lines: Line<OriginZeroLine>,
+    grid_axis_indexes: Line<u16>,
+    stacking_axis_lines: Line<OriginZeroLine>,
+    inner_node_size: Size<Option<f32>>,
+) -> GridItem {
+    let stacking_axis_indexes = Line { start: 0u16, end: 2u16 }
+    let (row, column, row_indexes, column_indexes) = match grid_axis {
+        .Inline => (stacking_axis_lines, grid_axis_lines, stacking_axis_indexes, grid_axis_indexes)
+        .Block => (grid_axis_lines, stacking_axis_lines, grid_axis_indexes, stacking_axis_indexes)
+    }
+    let item = GridItem {
+        node: g.node
+        source_order: std.u32.MAX
+        row
+        column
+        is_compressible_replaced: false
+        is_replaced: false
+        overflow: Point { x: Overflow.Visible, y: Overflow.Visible }
+        box_sizing: .BorderBox
+        size: Size.auto_dim()
+        min_size: Size.auto_lpa()
+        max_size: Size.auto_lpa()
+        aspect_ratio: .None
+        padding: Rect.zero_lp()
+        border: Rect.zero_lp()
+        margin: Rect.zero_lpa()
+        align_self: ALIGN_ITEMS_START
+        justify_self: ALIGN_ITEMS_START
+        baseline: .None
+        baseline_shim: 0.0
+        row_indexes
+        column_indexes
+        crosses_flexible_row: false
+        crosses_flexible_column: false
+        crosses_intrinsic_row: false
+        crosses_intrinsic_column: false
+        grid_area_size_cache: .None
+        known_dimensions_cache: .None
+        min_content_contribution_cache: SIZE_NONE.with(grid_axis, .Some(g.min_content))
+        minimum_contribution_cache: SIZE_NONE
+        max_content_contribution_cache: SIZE_NONE.with(grid_axis, .Some(g.max_content))
+        y_position: 0.0
+        height: 0.0
+        oof_candidates: OofCandidates.new()
+    }
+    let minimum = g.resolve_minimum(tree, item, grid_axis, grid_axis_tracks, inner_node_size)
+    item.minimum_contribution_cache.set(grid_axis, .Some(minimum))
+    item
+}
+
+/// Whether sizing the grid-axis tracks uses the items' max-content contributions.
+priv fn track_sizing_uses_max_content_contributions(
+    grid_axis_tracks: [GridTrack],
+    axis_available_grid_space: AvailableSpace,
+    axis_inner_node_size: Option<f32>,
+) -> bool {
+    let size_indefinite = axis_inner_node_size.is_none()
+    let max_content_constraint = axis_available_grid_space is .MaxContent
+    for i in 0..grid_axis_tracks.len() {
+        let track = grid_axis_tracks[i]
+        if track.min_track_sizing_function.is_max_content()
+            || track.max_track_sizing_function.is_max_content_alike()
+            || (max_content_constraint && track.min_track_sizing_function.is_auto())
+            || (size_indefinite && (track.uses_percentage() || track.is_flexible()))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Group the auto-placed items in `items[start_index..]` by span and measure their grid-axis contributions.
+priv fn collect_item_groups<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    mut items: Vec<GridItem>,
+    start_index: u64,
+    grid_axis: AbstractAxis,
+    inner_node_size: Size<Option<f32>>,
+    measure_max_content: bool,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> Vec<ItemGroup> {
+    let groups: Vec<ItemGroup> = []
+    let grid_area_size = inner_node_size.with(grid_axis, .None)
+    for i in start_index..items.len() {
+        let span = items[i].span(grid_axis)
+        let margin = items[i].margins_axis_sums_with_baseline_shims(grid_area_size.width, tree).get(grid_axis)
+        let min_content = items[i].min_content_contribution_cached(grid_axis, mut tree, grid_area_size, grid_area_size, measure)
+        let max_content: f32 = if measure_max_content {
+            items[i].max_content_contribution_cached(grid_axis, mut tree, grid_area_size, grid_area_size, measure) + margin
+        } else {
+            0.0
+        }
+        let padding_border = items[i].padding_border_size(tree, grid_area_size)
+        let explicit_minimum = items[i].explicit_minimum_contribution(mut tree, grid_axis, grid_area_size, padding_border, measure)
+        let content_minimum: Option<ContentMinimum> = if explicit_minimum.is_some() {
+            .None
+        } else {
+            let cm_val = min_content
+            if items[i].is_compressible_replaced {
+                let sz = items[i].size.get(grid_axis).maybe_resolve(.Some(0.0), { val, basis => tree.calc(val, basis) })
+                let max_sz = items[i].max_size.get(grid_axis).maybe_resolve(.Some(0.0), { val, basis => tree.calc(val, basis) })
+                cm_val = f32_maybe_min(f32_maybe_min(cm_val, sz), max_sz)
+            }
+            .Some(ContentMinimum {
+                outer_contribution: cm_val + margin
+                outer_floor: f32_min(cm_val, padding_border.get(grid_axis)) + margin
+            })
+        }
+
+        let group_idx: u64 = match groups.find_index({ g => g.span == span }) {
+            .Some(idx) => idx
+            .None => {
+                let idx = groups.len()
+                groups.push(ItemGroup {
+                    node: items[i].node
+                    span
+                    min_content: 0.0
+                    max_content: 0.0
+                    explicit_minimum: 0.0
+                    content_minimum: .None
+                })
+                idx
+            }
+        }
+        groups[group_idx].min_content = f32_max(groups[group_idx].min_content, min_content + margin)
+        groups[group_idx].max_content = f32_max(groups[group_idx].max_content, max_content)
+        if explicit_minimum is .Some(em) {
+            groups[group_idx].explicit_minimum = f32_max(groups[group_idx].explicit_minimum, em + margin)
+        }
+        if content_minimum is .Some(cm) {
+            groups[group_idx].content_minimum = match groups[group_idx].content_minimum {
+                .Some(largest) => .Some(ContentMinimum {
+                    outer_contribution: f32_max(largest.outer_contribution, cm.outer_contribution)
+                    outer_floor: f32_max(largest.outer_floor, cm.outer_floor)
+                })
+                .None => .Some(cm)
+            }
+        }
+    }
+    groups
+}
+
+/// Create the resolver for the line names of the grid axis, along with the number of explicit tracks in that axis.
+priv fn grid_axis_line_resolver(
+    style: Style,
+    grid_axis: AbstractAxis,
+    auto_repetition_count: u16,
+    template_track_count: u16,
+) -> (NamedLineResolver, u16) {
+    let (col_auto_rep, row_auto_rep) = match grid_axis {
+        .Inline => (auto_repetition_count, 0u16)
+        .Block => (0u16, auto_repetition_count)
+    }
+    let name_resolver = NamedLineResolver.new(style, col_auto_rep, row_auto_rep)
+    let area_count = match grid_axis {
+        .Inline => name_resolver.area_column_count()
+        .Block => name_resolver.area_row_count()
+    }
+    let max_count = if template_track_count > area_count { template_track_count } else { area_count }
+    let explicit_track_count = if max_count < MAX_GRID_TRACKS { max_count } else { MAX_GRID_TRACKS }
+    match grid_axis {
+        .Inline => name_resolver.set_explicit_column_count(explicit_track_count)
+        .Block => name_resolver.set_explicit_row_count(explicit_track_count)
+    }
+    (name_resolver, explicit_track_count)
+}
+
+/// Span of an `OriginZeroGridPlacement` line pair.
+priv fn oz_placement_span_of(placement: Line<OriginZeroGridPlacement>) -> u16 {
+    if oz_placement_is_definite(placement) {
+        line_oz_span(oz_placement_resolve_definite_grid_lines(placement))
+    } else {
+        oz_placement_indefinite_span(placement)
+    }
+}
+
+/// Whether a child style represents an in-flow item.
+priv fn style_is_in_flow(child_style: Style) -> bool {
+    !(child_style.box_generation_mode() is .None) && !child_style.position.is_out_of_flow()
+}
+
+/// Resolve the hypothetical size of each track of an auto-repeat that has intrinsically sized tracks,
+/// from which the number of repetitions is computed (<https://drafts.csswg.org/css-grid-3/#intrinsic-auto-repeat>).
+priv fn intrinsic_auto_repeat_track_sizes<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node_id: NodeId,
+    constants: GridContainerConstants,
+    grid_axis: AbstractAxis,
+    single_repetition_track_count: u16,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> Vec<f32> {
+    let inner_node_size = constants.inner_node_size
+
+    let tracks_before_repeat: u64 = 0
+    let repeat_track_count: u64 = 0
+    {
+        let style: view Style = tree.get_style(node_id)
+        let template: [GridTemplateComponent] = match grid_axis {
+            .Inline => style.grid_template_columns.view_of()
+            .Block => style.grid_template_rows.view_of()
+        }
+        for i in 0..template.len() {
+            match template[i] {
+                .Single(_) => { tracks_before_repeat += 1 }
+                .Repeat(rep) => match rep.count {
+                    .Count(count) => {
+                        tracks_before_repeat += count.to_u64() * rep.track_count().to_u64()
+                    }
+                    .AutoFit | .AutoFill => {
+                        repeat_track_count = rep.track_count().to_u64()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let child_count = tree.child_count(node_id)
+    let largest_span: u64 = 0
+    for i in 0..child_count {
+        let child_node = tree.get_child_id(node_id, i)
+        let child_style: view Style = tree.get_style(child_node)
+        if !style_is_in_flow(child_style) {
+            continue
+        }
+        let gp: Line<GridPlacement> = match grid_axis {
+            .Inline => child_style.grid_column.clone()
+            .Block => child_style.grid_row.clone()
+        }
+        let oz = line_grid_placement_into_origin_zero_ignoring_named(gp, single_repetition_track_count)
+        let sp = oz_placement_span_of(oz).to_u64()
+        if sp > largest_span {
+            largest_span = sp
+        }
+    }
+
+    let extra_span: u64 = if largest_span > 2 { largest_span - 2 } else { 0 }
+    let repetition_count: u64 = 2 + extra_span / repeat_track_count
+    let raw_track_count: u64 = single_repetition_track_count.to_u64() + (repetition_count - 1) * repeat_track_count
+    let max_tracks_u64: u64 = MAX_GRID_TRACKS.to_u64()
+    let track_count: u64 = if raw_track_count < max_tracks_u64 { raw_track_count } else { max_tracks_u64 }
+
+    let (name_resolver, _) = grid_axis_line_resolver(
+        tree.get_style(node_id),
+        grid_axis,
+        repetition_count.to_u16(),
+        track_count.to_u16(),
+    )
+    let grid_axis_counts = TrackCounts.from_raw(0, track_count.to_u16(), 0)
+    let stacking_axis_lines = Line { start: OriginZeroLine { raw: 0 }, end: OriginZeroLine { raw: 1 } }
+
+    let items: Vec<GridItem> = []
+    for index in 0..child_count {
+        let child_node = tree.get_child_id(node_id, index)
+        let child_style: view Style = tree.get_style(child_node)
+        if !style_is_in_flow(child_style) {
+            continue
+        }
+        let non_named = match grid_axis {
+            .Inline => name_resolver.resolve_column_names(child_style.grid_column)
+            .Block => name_resolver.resolve_row_names(child_style.grid_row)
+        }
+        let placement = line_non_named_into_origin_zero(non_named, track_count.to_u16())
+        let raw_span = oz_placement_span_of(placement)
+        let span: u16 = if raw_span < track_count.to_u16() { raw_span } else { track_count.to_u16() }
+        let item = GridItem.new_with_style_and_order(
+            child_node,
+            child_style,
+            constants.align_items,
+            constants.justify_items,
+            index.to_u32(),
+        )
+        let grid_axis_lines = Line {
+            start: OriginZeroLine { raw: 0 }
+            end: OriginZeroLine { raw: span.to_i16() }
+        }
+        match grid_axis {
+            .Inline => {
+                item.column = grid_axis_lines
+                item.row = stacking_axis_lines
+                if item.align_self.is_stretch_or_normal() {
+                    item.align_self = ALIGN_ITEMS_START
+                }
+            }
+            .Block => {
+                item.row = grid_axis_lines
+                item.column = stacking_axis_lines
+                if item.justify_self.is_stretch_or_normal() {
+                    item.justify_self = ALIGN_ITEMS_START
+                }
+            }
+        }
+        items.push(move item)
+    }
+
+    let grid_axis_tracks: Vec<GridTrack> = []
+    initialize_grid_tracks(
+        mut grid_axis_tracks,
+        grid_axis_counts,
+        tree.get_style(node_id),
+        grid_axis.as_abs_naive(),
+        repetition_count.to_u16(),
+        { _idx => true },
+    )
+
+    let measure_max_content = track_sizing_uses_max_content_contributions(
+        grid_axis_tracks.view_of(),
+        constants.available_grid_space.get(grid_axis),
+        inner_node_size.get(grid_axis),
+    )
+    let groups = collect_item_groups(mut tree, mut items, 0, grid_axis, inner_node_size, measure_max_content, measure)
+    items.clear()
+    for gi in 0..groups.len() {
+        let group = groups[gi]
+        let span: u64 = group.span.to_u64()
+        if span <= track_count {
+            for start in 0..=(track_count - span) {
+                let grid_axis_lines = Line {
+                    start: grid_axis_counts.track_to_prev_oz_line(start.to_u16())
+                    end: grid_axis_counts.track_to_prev_oz_line((start + span).to_u16())
+                }
+                let grid_axis_indexes = Line { start: (2 * start).to_u16(), end: (2 * (start + span)).to_u16() }
+                items.push(group.virtual_item(
+                    tree,
+                    grid_axis,
+                    grid_axis_tracks.view_of(),
+                    grid_axis_lines,
+                    grid_axis_indexes,
+                    stacking_axis_lines,
+                    inner_node_size,
+                ))
+            }
+        }
+    }
+
+    let stacking_axis_tracks: Vec<GridTrack> = Vec.with_capacity(3)
+    stacking_axis_tracks.push(GridTrack.gutter(LP_ZERO))
+    stacking_axis_tracks.push(GridTrack.new(MIN_TRACK_AUTO, MAX_TRACK_AUTO))
+    stacking_axis_tracks.push(GridTrack.gutter(LP_ZERO))
+
+    match grid_axis {
+        .Inline => determine_if_item_crosses_flexible_or_intrinsic_tracks(
+            mut items,
+            grid_axis_tracks.view_of(),
+            stacking_axis_tracks.view_of(),
+        )
+        .Block => determine_if_item_crosses_flexible_or_intrinsic_tracks(
+            mut items,
+            stacking_axis_tracks.view_of(),
+            grid_axis_tracks.view_of(),
+        )
+    }
+
+    let (grid_axis_alignment, stacking_axis_alignment) = match grid_axis {
+        .Inline => (constants.justify_content, constants.align_content)
+        .Block => (constants.align_content, constants.justify_content)
+    }
+    let item_count = items.len()
+    track_sizing_algorithm(
+        mut tree,
+        grid_axis,
+        constants.inner_min_size.get(grid_axis),
+        constants.inner_max_size.get(grid_axis),
+        grid_axis_alignment,
+        stacking_axis_alignment,
+        constants.available_grid_space,
+        inner_node_size,
+        mut grid_axis_tracks,
+        mut stacking_axis_tracks,
+        mut items,
+        item_count,
+        .None,
+        false,
+        measure,
+    )
+
+    let out: Vec<f32> = Vec.with_capacity(repeat_track_count)
+    for index in 0..repeat_track_count {
+        let best: f32 = 1.0
+        for r in 0..repetition_count {
+            let track_idx = tracks_before_repeat + r * repeat_track_count + index
+            let vec_idx = 2 * track_idx + 1
+            if vec_idx < grid_axis_tracks.len() {
+                best = f32_max(best, grid_axis_tracks[vec_idx].fit_content_limited_growth_limit())
+            }
+        }
+        out.push(best)
+    }
+    out
+}
+
+/// Construct `DetailedGridLanesItemInfo` from a placed `GridItem` and container grid axis.
+priv fn detailed_lanes_item_info_from_grid_item(item: GridItem, grid_axis: AbstractAxis) -> DetailedGridLanesItemInfo {
+    let indexes = item.placement_indexes(grid_axis)
+    DetailedGridLanesItemInfo { start: indexes.start / 2 + 1, end: indexes.end / 2 + 1 }
+}
+
+/// Compute CSS Grid Lanes (Masonry) layout for `node_id` and its direct children.
+pub fn compute_grid_lanes_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node_id: NodeId,
+    inputs: LayoutInput,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> LayoutOutput {
+    let known_dimensions = inputs.known_dimensions
+    let run_mode = inputs.run_mode
+
+    let constants = compute_container_constants(tree, tree.get_style(node_id), inputs)
+    let direction = constants.direction
+    let contain = constants.contain
+    let containing_block_claims = constants.containing_block_claims
+    let padding = constants.padding
+    let border = constants.border
+    let padding_border_size = constants.padding_border_size
+    let min_size = constants.min_size
+    let max_size = constants.max_size
+    let preferred_size = constants.preferred_size
+    let scrollbar_gutter = constants.scrollbar_gutter
+    let is_scroll_container = constants.is_scroll_container
+    let content_box_inset = constants.content_box_inset
+    let align_content = constants.align_content
+    let justify_content = constants.justify_content
+    let align_items = constants.align_items
+    let justify_items = constants.justify_items
+    let available_grid_space = constants.available_grid_space
+    let outer_node_size = constants.outer_node_size
+    let inner_min_size = constants.inner_min_size
+    let inner_max_size = constants.inner_max_size
+    let inner_node_size = constants.inner_node_size
+
+    let (grid_axis, fit_tolerance, dense, stacking_gap_style) = {
+        let style: view Style = tree.get_style(node_id)
+        let ga: AbstractAxis = match style.grid_lanes_direction {
+            .Row => .Block
+            .Column => .Inline
+            .Normal => {
+                if style.grid_template_columns.is_empty() && !style.grid_template_rows.is_empty() {
+                    .Block
+                } else {
+                    .Inline
+                }
+            }
+        }
+        (ga, style.fit_tolerance, style.grid_auto_flow.is_dense(), style.gap.get(ga.other()))
+    }
+    let stacking_axis = grid_axis.other()
+    let (grid_axis_alignment, stacking_axis_alignment) = match grid_axis {
+        .Inline => (justify_content, align_content)
+        .Block => (align_content, justify_content)
+    }
+
+    if run_mode is .ComputeSize {
+        match (outer_node_size.width, outer_node_size.height) {
+            (.Some(width), .Some(height)) => { return LayoutOutput.from_outer_size(Size { width, height }) }
+            _ => {}
+        }
+        match inputs.axis {
+            .Horizontal => {
+                if outer_node_size.width is .Some(width) {
+                    return LayoutOutput.from_outer_size(Size { width, height: 0.0 })
+                }
+            }
+            .Vertical => {
+                if outer_node_size.height is .Some(height) {
+                    return LayoutOutput.from_outer_size(Size { width: 0.0, height })
+                }
+            }
+            .Both => {}
+        }
+    }
+
+    // 1. Resolve the explicit grid in the grid axis
+    let auto_fit_container_size = size_opt_maybe_sub_f32(
+        size_opt_maybe_max_f32(
+            size_opt_maybe_clamp(outer_node_size.or(max_size).or(min_size), min_size, max_size),
+            padding_border_size,
+        ),
+        content_box_inset.sum_axes(),
+    )
+    let auto_repeat_fit_strategy: Size<AutoRepeatStrategy> = outer_node_size.or(max_size).map { val =>
+        match val {
+            .Some(_) => AutoRepeatStrategy.MaxRepetitionsThatDoNotOverflow
+            .None => AutoRepeatStrategy.MinRepetitionsThatDoOverflow
+        }
+    }
+
+    let (auto_repetition_count, template_track_count) = compute_explicit_grid_size_in_axis(
+        tree.get_style(node_id),
+        auto_fit_container_size.get(grid_axis),
+        auto_repeat_fit_strategy.get(grid_axis),
+        { val, basis => tree.calc(val, basis) },
+        grid_axis.as_abs_naive(),
+        .None,
+    )
+    if template_track_count == 0 {
+        let empty_sizes: [f32; 0] = []
+        let (is_intrinsic_auto_repeat, single_repetition_track_count) = compute_explicit_grid_size_in_axis(
+            tree.get_style(node_id),
+            .None,
+            auto_repeat_fit_strategy.get(grid_axis),
+            { val, basis => tree.calc(val, basis) },
+            grid_axis.as_abs_naive(),
+            .Some(empty_sizes[..]),
+        )
+        if is_intrinsic_auto_repeat == 1 {
+            let track_sizes: Vec<f32> = match auto_fit_container_size.get(grid_axis) {
+                .Some(_) => intrinsic_auto_repeat_track_sizes(
+                    mut tree,
+                    node_id,
+                    constants,
+                    grid_axis,
+                    single_repetition_track_count,
+                    measure,
+                )
+                .None => []
+            }
+            let (rep, cnt) = compute_explicit_grid_size_in_axis(
+                tree.get_style(node_id),
+                auto_fit_container_size.get(grid_axis),
+                auto_repeat_fit_strategy.get(grid_axis),
+                { val, basis => tree.calc(val, basis) },
+                grid_axis.as_abs_naive(),
+                .Some(track_sizes.view_of()),
+            )
+            auto_repetition_count = rep
+            template_track_count = cnt
+        }
+    }
+
+    let (name_resolver, explicit_track_count) = grid_axis_line_resolver(
+        tree.get_style(node_id),
+        grid_axis,
+        auto_repetition_count,
+        template_track_count,
+    )
+
+    // 2. Create the grid items (definite grid-axis items first for track sizing)
+    let child_count = tree.child_count(node_id)
+    let definite_items: Vec<GridItem> = []
+    let definite_placements: Vec<InBothAbsAxis<Line<OriginZeroGridPlacement>>> = []
+    let auto_items: Vec<GridItem> = Vec.with_capacity(child_count)
+    let auto_placements: Vec<InBothAbsAxis<Line<OriginZeroGridPlacement>>> = Vec.with_capacity(child_count)
+
+    for index in 0..child_count {
+        let child_node = tree.get_child_id(node_id, index)
+        let child_style: view Style = tree.get_style(child_node)
+        if !style_is_in_flow(child_style) {
+            continue
+        }
+        let non_named = match grid_axis {
+            .Inline => name_resolver.resolve_column_names(child_style.grid_column)
+            .Block => name_resolver.resolve_row_names(child_style.grid_row)
+        }
+        let grid_axis_placement = line_non_named_into_origin_zero(non_named, explicit_track_count)
+        let stacking_axis_placement = Line { start: OriginZeroGridPlacement.Auto, end: OriginZeroGridPlacement.Auto }
+        let placement = match grid_axis {
+            .Inline => InBothAbsAxis { horizontal: grid_axis_placement, vertical: stacking_axis_placement }
+            .Block => InBothAbsAxis { horizontal: stacking_axis_placement, vertical: grid_axis_placement }
+        }
+        let item = GridItem.new_with_style_and_order(
+            child_node,
+            child_style,
+            align_items,
+            justify_items,
+            index.to_u32(),
+        )
+        // Items are not stretched in the stacking axis when measured: they take their max-content size
+        match stacking_axis {
+            .Inline => {
+                if item.justify_self.is_stretch_or_normal() {
+                    item.justify_self = ALIGN_ITEMS_START
+                }
+            }
+            .Block => {
+                if item.align_self.is_stretch_or_normal() {
+                    item.align_self = ALIGN_ITEMS_START
+                }
+            }
+        }
+        if oz_placement_is_definite(grid_axis_placement) {
+            definite_items.push(move item)
+            definite_placements.push(placement)
+        } else {
+            auto_items.push(move item)
+            auto_placements.push(placement)
+        }
+    }
+    let definite_count = definite_items.len()
+    definite_items.append_move(move auto_items)
+    let items = move definite_items
+    definite_placements.append_move(move auto_placements)
+    let placements = move definite_placements
+
+    // 3. Estimate grid-axis track counts
+    let min_line: i16 = 0
+    let max_line: i16 = explicit_track_count.to_i16()
+    for i in 0..definite_count {
+        let lines = oz_placement_resolve_definite_grid_lines(placements[i].get(grid_axis.as_abs_naive()))
+        if lines.start.raw < min_line { min_line = lines.start.raw }
+        if lines.end.raw > max_line { max_line = lines.end.raw }
+    }
+    let max_auto_span: u64 = 0
+    let auto_span_sum: u64 = 0
+    let max_tracks_u64: u64 = MAX_GRID_TRACKS.to_u64()
+    for i in definite_count..placements.len() {
+        let raw_span = oz_placement_indefinite_span(placements[i].get(grid_axis.as_abs_naive())).to_u64()
+        let clamped_lo = if raw_span < 1 { 1 } else { raw_span }
+        let span = if clamped_lo > max_tracks_u64 { max_tracks_u64 } else { clamped_lo }
+        if span > max_auto_span { max_auto_span = span }
+        auto_span_sum = if auto_span_sum > std.u64.MAX - span { std.u64.MAX } else { auto_span_sum + span }
+    }
+    if max_auto_span > 0 {
+        let sum_i32 = min_line.to_i32() + max_auto_span.to_i32()
+        let required_end: i16 = if sum_i32 > std.i16.MAX.to_i32() { std.i16.MAX } else { sum_i32.to_i16() }
+        if required_end > max_line { max_line = required_end }
+    }
+    let grid_axis_counts = TrackCounts.from_raw(
+        (-min_line).to_u16(),
+        explicit_track_count,
+        (max_line - explicit_track_count.to_i16()).to_u16(),
+    )
+    let stacking_axis_counts = TrackCounts.from_raw(0, 1, 0)
+    let track_count: u64 = grid_axis_counts.len()
+    let (col_counts, row_counts) = match grid_axis {
+        .Inline => (grid_axis_counts, stacking_axis_counts)
+        .Block => (stacking_axis_counts, grid_axis_counts)
+    }
+
+    // 4. Initialize tracks
+    let occupied_tracks: Vec<bool> = []
+    if auto_repetition_count > 0 && track_count > 0 {
+        occupied_tracks = Vec.filled(track_count, false)
+        let take_count = if auto_span_sum < track_count { auto_span_sum } else { track_count }
+        for i in 0..take_count {
+            occupied_tracks[i] = true
+        }
+        for i in 0..definite_count {
+            let lines = oz_placement_resolve_definite_grid_lines(placements[i].get(grid_axis.as_abs_naive()))
+            let start = (lines.start.raw - min_line).to_u64()
+            let end = (lines.end.raw - min_line).to_u64()
+            for t in start..end {
+                occupied_tracks[t] = true
+            }
+        }
+    }
+    let grid_axis_tracks: Vec<GridTrack> = []
+    initialize_grid_tracks(
+        mut grid_axis_tracks,
+        grid_axis_counts,
+        tree.get_style(node_id),
+        grid_axis.as_abs_naive(),
+        auto_repetition_count,
+        { track_index =>
+            if track_index < occupied_tracks.len() { occupied_tracks[track_index] } else { true }
+        },
+    )
+    let stacking_axis_tracks: Vec<GridTrack> = Vec.with_capacity(3)
+    stacking_axis_tracks.push(GridTrack.gutter(LP_ZERO))
+    stacking_axis_tracks.push(GridTrack.new(MIN_TRACK_AUTO, MAX_TRACK_AUTO))
+    stacking_axis_tracks.push(GridTrack.gutter(LP_ZERO))
+
+    // Assign resolved grid-axis lines for definite items and provisional lines for auto items
+    let stacking_axis_lines = Line {
+        start: stacking_axis_counts.track_to_prev_oz_line(0)
+        end: stacking_axis_counts.track_to_prev_oz_line(1)
+    }
+    let max_provisional_span: u64 = if track_count > 1 { track_count } else { 1 }
+    for i in 0..items.len() {
+        let gp = placements[i].get(grid_axis.as_abs_naive())
+        let grid_axis_lines = if oz_placement_is_definite(gp) {
+            oz_placement_resolve_definite_grid_lines(gp)
+        } else {
+            let raw_span = oz_placement_indefinite_span(gp).to_u64()
+            let span_u64 = if raw_span < 1 {
+                1
+            } else if raw_span > max_provisional_span {
+                max_provisional_span
+            } else {
+                raw_span
+            }
+            Line {
+                start: grid_axis_counts.track_to_prev_oz_line(0)
+                end: grid_axis_counts.track_to_prev_oz_line(span_u64.to_u16())
+            }
+        }
+        match grid_axis {
+            .Inline => {
+                items[i].column = grid_axis_lines
+                items[i].row = stacking_axis_lines
+            }
+            .Block => {
+                items[i].row = grid_axis_lines
+                items[i].column = stacking_axis_lines
+            }
+        }
+    }
+
+    // Baseline alignment in the grid axis (row lanes only, since Taffy only has horizontal baselines)
+    let margin_box_baselines: Vec<Option<f32>> = []
+    if grid_axis is .Block {
+        let any_baseline = for i in 0..items.len() {
+            if items[i].align_self.keyword is .Baseline {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_baseline {
+            resolve_item_track_indexes(mut items, col_counts, row_counts)
+            determine_if_item_crosses_flexible_or_intrinsic_tracks(
+                mut items,
+                stacking_axis_tracks.view_of(),
+                grid_axis_tracks.view_of(),
+            )
+            margin_box_baselines = measure_margin_box_baselines(mut tree, items.view_of(), inner_node_size, measure)
+            shim_baseline_aligned_items(mut items, margin_box_baselines.view_of(), track_count) { item, index =>
+                if index < definite_count {
+                    .Some((item.row_indexes.start / 2).to_u64())
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+
+    // Synthesize virtual items for auto-placed span groups during track sizing
+    let auto_placed_count = items.len() - definite_count
+    let virtual_groups: Vec<ItemGroup> = []
+    let virtual_group_indexes: Vec<u64> = []
+    let grid_axis_size_indefinite = inner_node_size.get(grid_axis).is_none()
+    let needs_virtual_items = false
+    if track_count > 0 {
+        for i in 0..grid_axis_tracks.len() {
+            let t = grid_axis_tracks[i]
+            if t.has_intrinsic_sizing_function()
+                || (grid_axis_size_indefinite && (t.uses_percentage() || t.is_flexible()))
+            {
+                needs_virtual_items = true
+                break
+            }
+        }
+    }
+    if needs_virtual_items {
+        let measure_max_content = track_sizing_uses_max_content_contributions(
+            grid_axis_tracks.view_of(),
+            available_grid_space.get(grid_axis),
+            inner_node_size.get(grid_axis),
+        )
+        virtual_groups = collect_item_groups(
+            mut tree,
+            mut items,
+            definite_count,
+            grid_axis,
+            inner_node_size,
+            measure_max_content,
+            measure,
+        )
+        let virtual_items: Vec<GridItem> = []
+        for group_index in 0..virtual_groups.len() {
+            let group = virtual_groups[group_index]
+            let raw_span = group.span.to_u64()
+            let span = if raw_span < 1 {
+                1
+            } else if raw_span > track_count {
+                track_count
+            } else {
+                raw_span
+            }
+            let max_start = if track_count >= span { track_count - span } else { 0 }
+            for start in 0..=max_start {
+                let all_uncollapsed = for t in start..(start + span) {
+                    if grid_axis_tracks[2 * t + 1].is_collapsed {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !all_uncollapsed {
+                    continue
+                }
+                let grid_axis_lines = Line {
+                    start: grid_axis_counts.track_to_prev_oz_line(start.to_u16())
+                    end: grid_axis_counts.track_to_prev_oz_line((start + span).to_u16())
+                }
+                let grid_axis_indexes = Line { start: (2 * start).to_u16(), end: (2 * (start + span)).to_u16() }
+                virtual_items.push(group.virtual_item(
+                    tree,
+                    grid_axis,
+                    grid_axis_tracks.view_of(),
+                    grid_axis_lines,
+                    grid_axis_indexes,
+                    stacking_axis_lines,
+                    inner_node_size,
+                ))
+                virtual_group_indexes.push(group_index)
+            }
+        }
+        let v_count = virtual_items.len()
+        items.append_move(move virtual_items)
+        if auto_placed_count >= v_count {
+            swap_leading_and_trailing_items(mut items, definite_count, v_count)
+        } else {
+            rotate_left_from(mut items, definite_count, auto_placed_count)
+        }
+    }
+    let virtual_count = virtual_group_indexes.len()
+    let sizing_count = definite_count + virtual_count
+
+    resolve_item_track_indexes(mut items, col_counts, row_counts)
+    match grid_axis {
+        .Inline => determine_if_item_crosses_flexible_or_intrinsic_tracks(
+            mut items,
+            grid_axis_tracks.view_of(),
+            stacking_axis_tracks.view_of(),
+        )
+        .Block => determine_if_item_crosses_flexible_or_intrinsic_tracks(
+            mut items,
+            stacking_axis_tracks.view_of(),
+            grid_axis_tracks.view_of(),
+        )
+    }
+
+    // 5. Size the grid-axis tracks from the definitely placed items and the virtual items
+    let stacking_axis_inner_size = inner_node_size.get(stacking_axis)
+    let estimate_mode: TrackSizeEstimateMode = match stacking_axis_inner_size {
+        .Some(sz) => {
+            stacking_axis_tracks[1].base_size = sz
+            .BaseSize
+        }
+        .None => .DefiniteMax
+    }
+    track_sizing_algorithm(
+        mut tree,
+        grid_axis,
+        inner_min_size.get(grid_axis),
+        inner_max_size.get(grid_axis),
+        grid_axis_alignment,
+        stacking_axis_alignment,
+        available_grid_space,
+        inner_node_size,
+        mut grid_axis_tracks,
+        mut stacking_axis_tracks,
+        mut items,
+        sizing_count,
+        estimate_mode,
+        false,
+        measure,
+    )
+    let track_size_sum: f32 = 0.0
+    for i in 0..grid_axis_tracks.len() {
+        track_size_sum += grid_axis_tracks[i].base_size
+    }
+
+    // The container's grid-axis size is now final
+    let resolved_style_size = known_dimensions.or(preferred_size)
+    let grid_axis_inset_sum = content_box_inset.grid_axis_sum(grid_axis.as_abs_naive())
+    let grid_axis_border_box = f32_max(
+        f32_maybe_clamp(
+            resolved_style_size.get(grid_axis) ?? (track_size_sum + grid_axis_inset_sum),
+            min_size.get(grid_axis),
+            max_size.get(grid_axis),
+        ),
+        padding_border_size.get(grid_axis),
+    )
+    let grid_axis_content_box = f32_max(0.0, grid_axis_border_box - grid_axis_inset_sum)
+    inner_node_size.set(grid_axis, .Some(grid_axis_content_box))
+
+    // Percentage track sizes and gaps, or underfilled flexible tracks (< 1fr total), re-run once
+    let grid_axis_size_was_indefinite = outer_node_size.get(grid_axis).is_none()
+    let has_percentage_track = false
+    let flex_factor_sum: f32 = 0.0
+    for i in 0..grid_axis_tracks.len() {
+        let t = grid_axis_tracks[i]
+        if t.uses_percentage() {
+            has_percentage_track = true
+        }
+        if t.is_flexible() {
+            flex_factor_sum += t.flex_factor()
+        }
+    }
+    let flexible_tracks_underfill = flex_factor_sum > 0.0 && flex_factor_sum < 1.0
+    if grid_axis_size_was_indefinite && (has_percentage_track || flexible_tracks_underfill) {
+        for i in 0..definite_count {
+            items[i].grid_area_size_cache = .None
+            items[i].min_content_contribution_cache.set(grid_axis, .None)
+            items[i].max_content_contribution_cache.set(grid_axis, .None)
+            items[i].minimum_contribution_cache.set(grid_axis, .None)
+        }
+        for vi in 0..virtual_count {
+            let item_idx = definite_count + vi
+            let group_index = virtual_group_indexes[vi]
+            items[item_idx].grid_area_size_cache = .None
+            let minimum = virtual_groups[group_index].resolve_minimum(
+                tree,
+                items[item_idx],
+                grid_axis,
+                grid_axis_tracks.view_of(),
+                inner_node_size,
+            )
+            items[item_idx].minimum_contribution_cache.set(grid_axis, .Some(minimum))
+        }
+        track_sizing_algorithm(
+            mut tree,
+            grid_axis,
+            inner_min_size.get(grid_axis),
+            inner_max_size.get(grid_axis),
+            grid_axis_alignment,
+            stacking_axis_alignment,
+            available_grid_space,
+            inner_node_size,
+            mut grid_axis_tracks,
+            mut stacking_axis_tracks,
+            mut items,
+            sizing_count,
+            estimate_mode,
+            false,
+            measure,
+        )
+    }
+
+    // Restore original auto-placed items order and discard virtual items
+    let restore_count = if auto_placed_count < virtual_count { auto_placed_count } else { virtual_count }
+    swap_leading_and_trailing_items(mut items, definite_count, restore_count)
+    items.truncate(definite_count + auto_placed_count)
+
+    let only_grid_axis_requested = match (inputs.axis, grid_axis) {
+        (.Horizontal, .Inline) | (.Vertical, .Block) => true
+        _ => false
+    }
+    if run_mode is .ComputeSize && only_grid_axis_requested {
+        let sz = SIZE_ZERO
+        sz.set(grid_axis, grid_axis_border_box)
+        return LayoutOutput.from_outer_size(sz)
+    }
+
+    // Align grid-axis tracks before measuring items against their grid areas
+    let inline_size_without_scrollbar = f32_max(grid_axis_border_box - padding_border_size.width, 0.0)
+    let inline_scrollbar_gutter_for_alignment = f32_min(scrollbar_gutter.x, inline_size_without_scrollbar)
+    match grid_axis {
+        .Inline => align_tracks(
+            grid_axis_content_box,
+            Line {
+                start: padding.left + (if direction.is_rtl() { inline_scrollbar_gutter_for_alignment } else { 0.0 })
+                end: padding.right + (if direction.is_rtl() { 0.0 } else { inline_scrollbar_gutter_for_alignment })
+            },
+            Line { start: border.left, end: border.right },
+            mut grid_axis_tracks,
+            grid_axis_alignment,
+            direction.is_rtl(),
+        )
+        .Block => align_tracks(
+            grid_axis_content_box,
+            Line { start: padding.top, end: padding.bottom },
+            Line { start: border.top, end: border.bottom },
+            mut grid_axis_tracks,
+            grid_axis_alignment,
+            false,
+        )
+    }
+
+    // 6. Place items along the stacking axis
+    let tie_threshold = fit_tolerance.resolve_or_zero(.Some(grid_axis_content_box), { val, basis => tree.calc(val, basis) })
+    let grid_axis_reversed = (grid_axis is .Inline) && direction.is_rtl()
+    let track_states: Vec<TrackState> = Vec.with_capacity(track_count)
+    let dense_openings: Vec<(u64, f32)> = []
+    let span_positions: Vec<(u64, f32)> = []
+    let span_window: Vec<u64> = []
+    let lane_placements: Vec<LanePlacement> = Vec.with_capacity(items.len())
+
+    // Place items in document order
+    let document_order: Vec<u64> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        document_order.push(i)
+    }
+    document_order.sort_unstable_by { a, b =>
+        let oa = items[a].source_order
+        let ob = items[b].source_order
+        if oa < ob { .Less } else if oa > ob { .Greater } else { .Equal }
+    }
+
+    let stacking_axis_size_was_indefinite = inner_node_size.get(stacking_axis).is_none()
+    let resolved_container_size: Option<(Size<f32>, f32)> = .None
+    let (stacking_range_end, container_border_box, stacking_axis_content_box) = loop {
+        let stacking_gap = stacking_gap_style.resolve_or_zero(
+            inner_node_size.get(stacking_axis),
+            { val, basis => tree.calc(val, basis) },
+        )
+        track_states.clear()
+        for _ in 0..track_count {
+            track_states.push(TrackState.new())
+        }
+        dense_openings.clear()
+        lane_placements.clear()
+        for _ in 0..items.len() {
+            lane_placements.push(LanePlacement {
+                start_track: 0
+                span: 0
+                position: 0.0
+                outer_size: 0.0
+                alignment_space: std.f32.INFINITY
+            })
+        }
+
+        let cursor: u64 = 0
+        let stacking_range_end: f32 = 0.0
+        for doc_i in 0..document_order.len() {
+            let index = document_order[doc_i]
+            let is_definite = index < definite_count
+            let indexes = items[index].placement_indexes(grid_axis)
+            let span: u64 = ((indexes.end - indexes.start) / 2).to_u64()
+            let start_track: u64 = if is_definite {
+                (indexes.start / 2).to_u64()
+            } else {
+                uncollapsed_span_positions(
+                    track_states.view_of(),
+                    grid_axis_tracks.view_of(),
+                    span,
+                    mut span_positions,
+                    mut span_window,
+                )
+                let lowest: f32 = std.f32.INFINITY
+                for si in 0..span_positions.len() {
+                    lowest = f32_min(lowest, span_positions[si].1)
+                }
+                let first_candidate: Option<u64> = .None
+                let cursor_candidate: Option<u64> = .None
+                for si in 0..span_positions.len() {
+                    let (st, pos) = span_positions[si]
+                    if pos <= lowest + tie_threshold {
+                        if first_candidate.is_none() {
+                            first_candidate = .Some(st)
+                        }
+                        if st >= cursor && cursor_candidate.is_none() {
+                            cursor_candidate = .Some(st)
+                            break
+                        }
+                    }
+                }
+                let chosen = cursor_candidate ?? (first_candidate ?? 0)
+                set_item_grid_axis_lines(mut items[index], grid_axis, grid_axis_counts, chosen, span)
+                chosen
+            }
+            let position = max_running_position(track_states.view_of(), start_track, span)
+
+            // Item containing block: grid area in grid axis, container content box in stacking axis
+            let grid_area_size = inner_node_size
+            let ga_line = grid_axis_area(grid_axis_tracks.view_of(), start_track, span, grid_axis_reversed)
+            grid_area_size.set(grid_axis, .Some(ga_line.end - ga_line.start))
+            let margins = items[index].margins_axis_sums_with_baseline_shims(grid_area_size.width, tree)
+            let margin_box_size = items[index].max_content_contribution(
+                stacking_axis,
+                mut tree,
+                grid_area_size,
+                grid_area_size,
+                measure,
+            ) + margins.get(stacking_axis)
+            let outer_size = f32_max(0.0, margin_box_size)
+            let extent = f32_max(0.0, margin_box_size + stacking_gap)
+
+            let backfill: Option<(u64, f32)> = if dense {
+                find_dense_placement(
+                    mut track_states,
+                    grid_axis_tracks.view_of(),
+                    start_track,
+                    span,
+                    is_definite,
+                    extent,
+                    position,
+                    tie_threshold,
+                    mut dense_openings,
+                )
+            } else {
+                .None
+            }
+            let alignment_space: f32 = std.f32.INFINITY
+            match backfill {
+                .Some((dense_start, dense_position)) => {
+                    if dense_start != start_track {
+                        set_item_grid_axis_lines(mut items[index], grid_axis, grid_axis_counts, dense_start, span)
+                    }
+                    for t in dense_start..(dense_start + span) {
+                        match track_states[t].occupy(dense_position, extent, index) {
+                            .Skipped { item_above, below_end } => {
+                                close_alignment_space(mut lane_placements, item_above, dense_position, stacking_gap)
+                                let space: f32 = match below_end {
+                                    .Some(b_end) => b_end - stacking_gap - (dense_position + outer_size)
+                                    .None => 0.0
+                                }
+                                alignment_space = f32_min(alignment_space, space)
+                            }
+                            .OpenEnd { item_above } => {
+                                close_alignment_space(mut lane_placements, item_above, dense_position, stacking_gap)
+                            }
+                        }
+                    }
+                    start_track = dense_start
+                    position = dense_position
+                }
+                .None => {
+                    if !is_definite {
+                        cursor = start_track + span
+                    }
+                    let new_position = position + extent
+                    for t in start_track..(start_track + span) {
+                        let previous = track_states[t].place(position, new_position, index, dense)
+                        close_alignment_space(mut lane_placements, previous, position, stacking_gap)
+                    }
+                }
+            }
+            stacking_range_end = f32_max(stacking_range_end, position + outer_size)
+            lane_placements[index] = LanePlacement { start_track, span, position, outer_size, alignment_space }
+        }
+
+        if resolved_container_size is .Some((cb_box, sa_cb)) {
+            break (stacking_range_end, cb_box, sa_cb)
+        }
+
+        // 7. Resolve the container's stacking-axis size
+        let stacking_axis_inset_sum = content_box_inset.grid_axis_sum(stacking_axis.as_abs_naive())
+        let stacking_axis_border_box = f32_max(
+            f32_maybe_clamp(
+                resolved_style_size.get(stacking_axis) ?? (stacking_range_end + stacking_axis_inset_sum),
+                min_size.get(stacking_axis),
+                max_size.get(stacking_axis),
+            ),
+            padding_border_size.get(stacking_axis),
+        )
+        let container_border_box = SIZE_ZERO
+        container_border_box.set(grid_axis, grid_axis_border_box)
+        container_border_box.set(stacking_axis, stacking_axis_border_box)
+        if run_mode is .ComputeSize {
+            return LayoutOutput.from_outer_size(container_border_box)
+        }
+        let stacking_axis_content_box = f32_max(0.0, stacking_axis_border_box - stacking_axis_inset_sum)
+
+        let any_item_uses_pct = false
+        if stacking_axis_size_was_indefinite && (stacking_axis is .Inline) && !stacking_gap_style.into_raw().uses_percentage() {
+            for i in 0..items.len() {
+                if inline_size_uses_percentage(items[i]) {
+                    any_item_uses_pct = true
+                    break
+                }
+            }
+        }
+        let needs_second_pass = stacking_axis_size_was_indefinite
+            && (stacking_axis is .Inline)
+            && (stacking_gap_style.into_raw().uses_percentage() || any_item_uses_pct)
+        if !needs_second_pass {
+            break (stacking_range_end, container_border_box, stacking_axis_content_box)
+        }
+        resolved_container_size = .Some((container_border_box, stacking_axis_content_box))
+        inner_node_size.set(stacking_axis, .Some(stacking_axis_content_box))
+    }
+
+    inner_node_size.set(stacking_axis, .Some(stacking_axis_content_box))
+
+    // The last item in each track may align into the space up to the content box end
+    for t in 0..track_states.len() {
+        if track_states[t].last_item is .Some(item_index) {
+            let lane = lane_placements[item_index]
+            lane_placements[item_index].alignment_space = f32_min(
+                lane.alignment_space,
+                stacking_axis_content_box - (lane.position + lane.outer_size),
+            )
+        }
+    }
+
+    // Now that every item has a track, its baseline is shared with the items of that track only
+    if !margin_box_baselines.is_empty() {
+        shim_baseline_aligned_items(mut items, margin_box_baselines.view_of(), track_count) { _item, index =>
+            .Some(lane_placements[index].start_track)
+        }
+    }
+
+    // Content distribution moves the stacking range as a whole
+    let raw_stacking_free_space = stacking_axis_content_box - stacking_range_end
+    let stacking_free_space = if stacking_axis_alignment.safety is .Safe {
+        f32_max(0.0, raw_stacking_free_space)
+    } else {
+        raw_stacking_free_space
+    }
+    let stacking_content_offset: f32 = match stacking_axis_alignment.keyword {
+        .Center | .SpaceAround | .SpaceEvenly => stacking_free_space / 2.0
+        .End | .FlexEnd => stacking_free_space
+        .Normal | .Start | .FlexStart | .Stretch | .SpaceBetween => 0.0
+    }
+
+    // 8. Position the items
+    let stacking_reversed = (stacking_axis is .Inline) && direction.is_rtl()
+    let stacking_origin: f32 = match stacking_axis {
+        .Block => border.top + padding.top + stacking_content_offset
+        .Inline => if stacking_reversed {
+            container_border_box.width - border.right - padding.right - stacking_content_offset
+        } else {
+            border.left + padding.left + stacking_content_offset
+        }
+    }
+
+    let padding_box_inset = border.add(Rect {
+        left: if direction.is_rtl() { scrollbar_gutter.x } else { 0.0 }
+        right: if direction.is_rtl() { 0.0 } else { scrollbar_gutter.x }
+        top: 0.0
+        bottom: scrollbar_gutter.y
+    })
+    let overflow_container = ScrollableOverflowContainer {
+        parent_is_scroll_container: is_scroll_container
+        parent_size: Size { width: container_border_box.width - padding_box_inset.horizontal_axis_sum(), height: 0.0 }
+        reversed: Point { x: direction.is_rtl(), y: false }
+        padding
+    }
+
+    let item_overflow_rect = RECT_ZERO
+    let oof_candidates = OofCandidates.new()
+    let container_alignment_styles = InBothAbsAxis { horizontal: justify_items, vertical: align_items }
+    let normal_as_start = InBothAbsAxis {
+        horizontal: stacking_axis is .Inline
+        vertical: stacking_axis is .Block
+    }
+    let stacking_containing_block_size: Option<f32> = if (stacking_axis is .Block) && stacking_axis_size_was_indefinite {
+        .None
+    } else {
+        .Some(stacking_axis_content_box)
+    }
+
+    for order_idx in 0..document_order.len() {
+        let index = document_order[order_idx]
+        let lane = lane_placements[index]
+        let ga_line = grid_axis_area(grid_axis_tracks.view_of(), lane.start_track, lane.span, grid_axis_reversed)
+        let stacking_extent = lane.outer_size + f32_max(0.0, lane.alignment_space)
+        let stacking_axis_area = if stacking_reversed {
+            Line { start: stacking_origin - lane.position - stacking_extent, end: stacking_origin - lane.position }
+        } else {
+            Line { start: stacking_origin + lane.position, end: stacking_origin + lane.position + stacking_extent }
+        }
+        let containing_block_size: Size<Option<f32>> = SIZE_NONE
+        containing_block_size.set(grid_axis, .Some(ga_line.end - ga_line.start))
+        containing_block_size.set(stacking_axis, stacking_containing_block_size)
+        let grid_area = match grid_axis {
+            .Inline => Rect {
+                left: ga_line.start
+                right: ga_line.end
+                top: stacking_axis_area.start
+                bottom: stacking_axis_area.end
+            }
+            .Block => Rect {
+                left: stacking_axis_area.start
+                right: stacking_axis_area.end
+                top: ga_line.start
+                bottom: ga_line.end
+            }
+        }
+        let item_node = items[index].node
+        let item_baseline_shim = items[index].baseline_shim
+        let (overflow_contribution, y_position, height, baseline) = align_and_position_item(
+            mut tree,
+            item_node,
+            order_idx.to_u32(),
+            grid_area,
+            containing_block_size,
+            container_alignment_styles,
+            normal_as_start,
+            item_baseline_shim,
+            direction,
+            padding_box_inset,
+            overflow_container,
+            mut items[index].oof_candidates,
+            measure,
+        )
+        items[index].y_position = y_position
+        items[index].height = height
+        items[index].baseline = baseline
+        item_overflow_rect = item_overflow_rect.union(overflow_contribution)
+    }
+
+    // 9. Build detailed grid lanes info and collect hidden and absolutely positioned children
+    let (tracks, areas) = match grid_axis {
+        .Inline => {
+            let detailed_column_line_names = name_resolver.detailed_line_names(.Horizontal)
+            let unused_row_line_names = GridLineNames.new()
+            let areas_map = name_resolver.populate_detailed_line_resolvers(
+                mut unused_row_line_names,
+                mut detailed_column_line_names,
+            )
+            (
+                DetailedGridTracksInfo.from_grid_tracks_and_track_count(
+                    grid_axis_counts,
+                    grid_axis_tracks.view_of(),
+                    move detailed_column_line_names,
+                ),
+                move areas_map,
+            )
+        }
+        .Block => {
+            let detailed_row_line_names = name_resolver.detailed_line_names(.Vertical)
+            let unused_column_line_names = GridLineNames.new()
+            let areas_map = name_resolver.populate_detailed_line_resolvers(
+                mut detailed_row_line_names,
+                mut unused_column_line_names,
+            )
+            (
+                DetailedGridTracksInfo.from_grid_tracks_and_track_count(
+                    grid_axis_counts,
+                    grid_axis_tracks.view_of(),
+                    move detailed_row_line_names,
+                ),
+                move areas_map,
+            )
+        }
+    }
+
+    let detailed_items: Vec<DetailedGridLanesItemInfo> = Vec.with_capacity(document_order.len())
+    for i in 0..document_order.len() {
+        detailed_items.push(detailed_lanes_item_info_from_grid_item(items[document_order[i]], grid_axis))
+    }
+    let detailed_grid_lanes_info = DetailedGridLanesInfo {
+        grid_axis: grid_axis.as_abs_naive()
+        tracks: move tracks
+        items: move detailed_items
+        areas: move areas
+    }
+    let padding_box = Rect {
+        left: padding_box_inset.left
+        right: container_border_box.width - padding_box_inset.right
+        top: padding_box_inset.top
+        bottom: container_border_box.height - padding_box_inset.bottom
+    }
+
+    let order: u32 = items.len().to_u32()
+    let in_flow_pos: u64 = 0
+    for index in 0..child_count {
+        if in_flow_pos < document_order.len() {
+            let item_index = document_order[in_flow_pos]
+            if items[item_index].source_order.to_u64() == index {
+                oof_candidates.append(mut items[item_index].oof_candidates)
+                in_flow_pos += 1
+                continue
+            }
+        }
+
+        let child = tree.get_child_id(node_id, index)
+        let is_hidden = tree.get_style(child).box_generation_mode() is .None
+        if is_hidden {
+            tree.set_unrounded_layout(child, Layout.with_order(order))
+            let _ = tree.perform_child_layout(
+                child,
+                SIZE_NONE,
+                SIZE_NONE,
+                Size.max_content_avail(),
+                .InherentSize,
+                LINE_FALSE,
+                measure,
+            )
+            order += 1
+            continue
+        }
+
+        let child_pos = tree.get_style(child).position
+        if child_pos.is_out_of_flow() {
+            let (justify_self, align_self, area) = {
+                let child_style: view Style = tree.get_style(child)
+                let item_direction = child_style.direction
+                let js = (child_style.justify_self ?? justify_items).resolve_self_relative(item_direction, direction, true)
+                let als = (child_style.align_self ?? align_items).resolve_self_relative(item_direction, direction, false)
+                let a: Rect<f32> = if containing_block_claims.for_position(child_pos) {
+                    detailed_grid_lanes_info.resolve_absolute_grid_area(
+                        child_style.grid_row,
+                        child_style.grid_column,
+                        direction,
+                        padding_box,
+                    )
+                } else {
+                    Rect {
+                        left: border.left + padding.left + (if direction.is_rtl() { scrollbar_gutter.x } else { 0.0 })
+                        right: container_border_box.width
+                            - border.right
+                            - padding.right
+                            - (if direction.is_rtl() { 0.0 } else { scrollbar_gutter.x })
+                        top: border.top + padding.top
+                        bottom: container_border_box.height - border.bottom - padding.bottom - scrollbar_gutter.y
+                    }
+                }
+                (js, als, a)
+            }
+
+            oof_candidates.push(OofCandidate {
+                node: child
+                order
+                position: child_pos
+                static_position: Point {
+                    x: AxisStaticPosition.from_alignment(
+                        justify_self,
+                        Line { start: area.left, end: area.right },
+                        direction.is_rtl(),
+                    )
+                    y: AxisStaticPosition.from_alignment(
+                        align_self,
+                        Line { start: area.top, end: area.bottom },
+                        false,
+                    )
+                }
+            })
+            order += 1
+        }
+    }
+
+    // Store detailed grid lanes info before the out-of-flow positioning pass
+    tree.set_detailed_grid_lanes_info(node_id, move detailed_grid_lanes_info)
+
+    let absolute_position_area = container_border_box.sub(padding_box_inset.sum_axes())
+    let absolute_position_offset = Point { x: padding_box_inset.left, y: padding_box_inset.top }
+    let oof_positioning_area: Option<OofPositioningArea> = .Some(OofPositioningArea {
+        size: absolute_position_area
+        offset: absolute_position_offset
+    })
+
+    let client_width = f32_max(container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x, 0.0)
+    let overflow_rect = if is_scroll_container {
+        item_overflow_rect.union(Rect {
+            left: if direction.is_rtl() { f32_min(client_width - padding.left, 0.0) } else { 0.0 }
+            right: if direction.is_rtl() { client_width } else { padding.right }
+            top: 0.0
+            bottom: padding.bottom
+        })
+    } else {
+        item_overflow_rect.union(Rect {
+            right: if direction.is_rtl() { client_width } else { 0.0 }
+            ..RECT_ZERO
+        })
+    }
+    let scrollable_overflow_rect = finalize_scrollable_overflow(
+        overflow_rect,
+        container_border_box.sub(border.sum_axes()).sub(Size { width: scrollbar_gutter.x, height: scrollbar_gutter.y }),
+        Point { x: direction.is_rtl(), y: false },
+        is_scroll_container,
+    )
+
+    // https://drafts.csswg.org/css-grid-3/#grid-lanes-baseline-alignment
+    let container_baseline: Option<f32> = if contain.suppresses_baseline() || items.is_empty() {
+        .None
+    } else if grid_axis is .Block {
+        let first_row: u16 = std.u16.MAX
+        for i in 0..items.len() {
+            if items[i].row_indexes.start < first_row {
+                first_row = items[i].row_indexes.start
+            }
+        }
+        let first_item_idx: Option<u64> = .None
+        let baseline_item_idx: Option<u64> = .None
+        for i in 0..document_order.len() {
+            let idx = document_order[i]
+            if items[idx].row_indexes.start == first_row {
+                if first_item_idx.is_none() {
+                    first_item_idx = .Some(idx)
+                }
+                if items[idx].participates_in_baseline_alignment() {
+                    baseline_item_idx = .Some(idx)
+                    break
+                }
+            }
+        }
+        let chosen_idx = baseline_item_idx ?? (first_item_idx ?? 0)
+        .Some(items[chosen_idx].y_position + (items[chosen_idx].baseline ?? items[chosen_idx].height))
+    } else {
+        let first_items: Vec<Option<u64>> = Vec.filled(track_count, .None)
+        for i in 0..document_order.len() {
+            let index = document_order[i]
+            let lane = lane_placements[index]
+            for t in lane.start_track..(lane.start_track + lane.span) {
+                let should_replace = match first_items[t] {
+                    .None => true
+                    .Some(first) => lane.position < lane_placements[first].position
+                }
+                if should_replace {
+                    first_items[t] = .Some(index)
+                }
+            }
+        }
+        let baseline: f32 = std.f32.INFINITY
+        let synthesized_baseline: f32 = std.f32.INFINITY
+        for t in 0..first_items.len() {
+            if first_items[t] is .Some(idx) {
+                match items[idx].baseline {
+                    .Some(item_baseline) => { baseline = f32_min(baseline, items[idx].y_position + item_baseline) }
+                    .None => { synthesized_baseline = f32_min(synthesized_baseline, items[idx].y_position + items[idx].height) }
+                }
+            }
+        }
+        .Some(if f32_is_finite(baseline) { baseline } else { synthesized_baseline })
+    }
+
+    let output = LayoutOutput.from_sizes_and_baselines(
+        container_border_box,
+        scrollable_overflow_rect,
+        Baselines.from_first(container_baseline),
+    )
+    output.oof_candidates = move oof_candidates
+    output.oof_positioning_area = oof_positioning_area
+    output
+}

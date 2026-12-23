@@ -1,0 +1,306 @@
+namespace taffy
+
+priv fn lanes_assert_near(actual: f32, expected: f32) {
+    assert f32_abs(actual - expected) < 0.01
+}
+
+priv fn lanes_no_measure(
+    inputs: LayoutInput,
+    _node_id: NodeId,
+    mut _ctx: Option<()>,
+    style: Style,
+    calc_pool: CalcPool,
+) -> LayoutOutput {
+    compute_leaf_layout(
+        inputs,
+        style,
+        { h, b => calc_pool.eval(h, b) },
+        { _k, _a => SIZE_ZERO },
+    )
+}
+
+test "grid_lanes: basic column lanes shortest-track placement" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let c1 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(50.0) } })
+    let c2 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(20.0) } })
+    let c3 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(30.0) } })
+    let c4 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(15.0) } })
+
+    let cols: Vec<GridTemplateComponent> = [
+        GridTemplateComponent.length(40.0),
+        GridTemplateComponent.length(40.0),
+    ]
+    let root = tree.new_with_children(
+        Style {
+            display: .GridLanes
+            grid_template_columns: move cols
+            gap: Size { width: LengthPercentage.length(10.0), height: LengthPercentage.length(5.0) }
+        },
+        [c1, c2, c3, c4],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail(), lanes_no_measure)?
+
+    let rl = tree.layout(root)?
+    lanes_assert_near(rl.size.width, 90.0)
+    lanes_assert_near(rl.size.height, 70.0)
+
+    // c1 -> col 0 (y=0..50), c2 -> col 1 (y=0..20), c3 -> col 1 (y=25..55), c4 -> col 0 (y=55..70)
+    let l1 = tree.layout(c1)?
+    let l2 = tree.layout(c2)?
+    let l3 = tree.layout(c3)?
+    let l4 = tree.layout(c4)?
+    lanes_assert_near(l1.location.x, 0.0)
+    lanes_assert_near(l1.location.y, 0.0)
+    lanes_assert_near(l2.location.x, 50.0)
+    lanes_assert_near(l2.location.y, 0.0)
+    lanes_assert_near(l3.location.x, 50.0)
+    lanes_assert_near(l3.location.y, 25.0)
+    lanes_assert_near(l4.location.x, 0.0)
+    lanes_assert_near(l4.location.y, 55.0)
+}
+
+test "grid_lanes: row lanes inferred from grid_template_rows" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let c1 = tree.new_leaf(Style { size: Size { width: Dimension.length(60.0), height: DIM_AUTO } })
+    let c2 = tree.new_leaf(Style { size: Size { width: Dimension.length(20.0), height: DIM_AUTO } })
+    let c3 = tree.new_leaf(Style { size: Size { width: Dimension.length(30.0), height: DIM_AUTO } })
+
+    let rows: Vec<GridTemplateComponent> = [
+        GridTemplateComponent.length(30.0),
+        GridTemplateComponent.length(30.0),
+    ]
+    let root = tree.new_with_children(
+        Style {
+            display: .GridLanes
+            grid_template_rows: move rows
+            gap: Size { width: LengthPercentage.length(10.0), height: LengthPercentage.length(5.0) }
+        },
+        [c1, c2, c3],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail(), lanes_no_measure)?
+
+    let rl = tree.layout(root)?
+    lanes_assert_near(rl.size.width, 60.0)
+    lanes_assert_near(rl.size.height, 65.0)
+
+    let l3 = tree.layout(c3)?
+    lanes_assert_near(l3.location.x, 30.0)
+    lanes_assert_near(l3.location.y, 35.0)
+    lanes_assert_near(l3.size.height, 30.0)
+
+    match tree.detailed_layout_info(root) {
+        .GridLanes(info) => {
+            assert info.view().grid_axis is .Vertical
+            assert info.view().grid_template_columns(1.0) == "none"
+            assert info.view().grid_template_rows(1.0) == "30px 30px"
+            assert info.view().items.len() == 3
+            assert info.view().items[0] == DetailedGridLanesItemInfo { start: 1, end: 2 }
+            assert info.view().items[1] == DetailedGridLanesItemInfo { start: 2, end: 3 }
+            assert info.view().items[2] == DetailedGridLanesItemInfo { start: 2, end: 3 }
+        }
+        _ => { assert false }
+    }
+}
+
+test "grid_lanes: fit_tolerance tie threshold and cursor advancement" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    // Three columns: c1 (30px), c2 (25px), c3 (28px).
+    // With fit_tolerance = 10px, all 3 tracks are within 10px of lowest (25px);
+    // cursor is at 3 (wraps to 0), so c4 goes to column 0 (y=30) instead of column 1 (y=25).
+    let c1 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(30.0) } })
+    let c2 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(25.0) } })
+    let c3 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(28.0) } })
+    let c4 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(10.0) } })
+
+    let cols: Vec<GridTemplateComponent> = [
+        GridTemplateComponent.length(40.0),
+        GridTemplateComponent.length(40.0),
+        GridTemplateComponent.length(40.0),
+    ]
+    let root = tree.new_with_children(
+        Style {
+            display: .GridLanes
+            grid_template_columns: move cols
+            fit_tolerance: FitTolerance.length(10.0)
+        },
+        [c1, c2, c3, c4],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail(), lanes_no_measure)?
+
+    let l4 = tree.layout(c4)?
+    lanes_assert_near(l4.location.x, 0.0)
+    lanes_assert_near(l4.location.y, 30.0)
+}
+
+test "grid_lanes: dense packing backfills skipped space of matching track size" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    // Col 0: c1 (40px). Col 1: empty (0px).
+    // c2 spans 2 columns (height 20px) -> placed at y=40, leaving skipped space [0..40] in col 1.
+    // c3 (1 col, height 30px) -> with dense packing, backfills col 1 at y=0 instead of y=60!
+    let c1 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(40.0) } })
+    let c2 = tree.new_leaf(Style {
+        size: Size { width: DIM_AUTO, height: Dimension.length(20.0) }
+        grid_column: line_grid_placement_from_span(2)
+    })
+    let c3 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(30.0) } })
+
+    let cols: Vec<GridTemplateComponent> = [
+        GridTemplateComponent.length(50.0),
+        GridTemplateComponent.length(50.0),
+    ]
+    let root = tree.new_with_children(
+        Style {
+            display: .GridLanes
+            grid_template_columns: move cols
+            grid_auto_flow: .RowDense
+        },
+        [c1, c2, c3],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail(), lanes_no_measure)?
+
+    let l3 = tree.layout(c3)?
+    lanes_assert_near(l3.location.x, 50.0)
+    lanes_assert_near(l3.location.y, 0.0)
+
+    let rl = tree.layout(root)?
+    lanes_assert_near(rl.size.height, 60.0)
+}
+
+test "grid_lanes: dense packing skips mismatched track size" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    // Col 0 is 40px, Col 1 is 80px.
+    // c1 (definite col 1, height 50px) -> col 1 at y=0..50.
+    // c2 (span 2, height 20px) -> y=50..70, leaving skipped space [0..50] in col 0 (width 40px).
+    // c3 (definite col 1, height 30px) -> normal placement col 1 (width 80px); col 0 doesn't match and is definite.
+    // c4 (auto, height 30px) -> normal placement col 0 (width 40px) at y=70, matches col 0's skipped [0..50] (width 40px) -> backfills y=0!
+    let c1 = tree.new_leaf(Style {
+        size: Size { width: DIM_AUTO, height: Dimension.length(50.0) }
+        grid_column: line_grid_placement_from_index(2)
+    })
+    let c2 = tree.new_leaf(Style {
+        size: Size { width: DIM_AUTO, height: Dimension.length(20.0) }
+        grid_column: line_grid_placement_from_span(2)
+    })
+    let c3 = tree.new_leaf(Style {
+        size: Size { width: DIM_AUTO, height: Dimension.length(30.0) }
+        grid_column: line_grid_placement_from_index(2)
+    })
+    let c4 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(30.0) } })
+
+    let cols: Vec<GridTemplateComponent> = [
+        GridTemplateComponent.length(40.0),
+        GridTemplateComponent.length(80.0),
+    ]
+    let root = tree.new_with_children(
+        Style {
+            display: .GridLanes
+            grid_template_columns: move cols
+            grid_auto_flow: .RowDense
+        },
+        [c1, c2, c3, c4],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail(), lanes_no_measure)?
+
+    let l3 = tree.layout(c3)?
+    lanes_assert_near(l3.location.x, 40.0)
+    lanes_assert_near(l3.location.y, 70.0)
+
+    let l4 = tree.layout(c4)?
+    lanes_assert_near(l4.location.x, 0.0)
+    lanes_assert_near(l4.location.y, 0.0)
+}
+
+test "grid_lanes: absolute child resolves grid-axis lines and full stacking padding box" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let c1 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(30.0) } })
+    let abs = tree.new_leaf(Style {
+        position: .Absolute
+        inset: Rect {
+            left: LPA_ZERO
+            right: LPA_ZERO
+            top: LPA_ZERO
+            bottom: LPA_ZERO
+        }
+        grid_column: Line { start: grid_line(2), end: grid_line(3) }
+    })
+
+    let cols: Vec<GridTemplateComponent> = [
+        GridTemplateComponent.length(40.0),
+        GridTemplateComponent.length(60.0),
+    ]
+    let root = tree.new_with_children(
+        Style {
+            display: .GridLanes
+            position: .Relative
+            size: Size.from_lengths(120.0, 100.0)
+            padding: Rect.length_lp(10.0)
+            grid_template_columns: move cols
+        },
+        [c1, abs],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail(), lanes_no_measure)?
+
+    let la = tree.layout(abs)?
+    lanes_assert_near(la.location.x, 50.0)
+    lanes_assert_near(la.location.y, 0.0)
+    lanes_assert_near(la.size.width, 60.0)
+    lanes_assert_near(la.size.height, 100.0)
+}
+
+test "grid_lanes: rtl column lanes reverses physical column order" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let c1 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(20.0) } })
+    let c2 = tree.new_leaf(Style { size: Size { width: DIM_AUTO, height: Dimension.length(20.0) } })
+
+    let cols: Vec<GridTemplateComponent> = [
+        GridTemplateComponent.length(30.0),
+        GridTemplateComponent.length(70.0),
+    ]
+    let root = tree.new_with_children(
+        Style {
+            display: .GridLanes
+            direction: .Rtl
+            grid_template_columns: move cols
+        },
+        [c1, c2],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail(), lanes_no_measure)?
+
+    let l1 = tree.layout(c1)?
+    let l2 = tree.layout(c2)?
+    // Column 0 (30px) is on the right (x=70), Column 1 (70px) is on the left (x=0)
+    lanes_assert_near(l1.location.x, 70.0)
+    lanes_assert_near(l1.size.width, 30.0)
+    lanes_assert_near(l2.location.x, 0.0)
+    lanes_assert_near(l2.size.width, 70.0)
+}
+
+test "grid_lanes: intrinsic auto-repeat column tracks" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let c1 = tree.new_leaf(Style { size: Size.from_lengths(40.0, 20.0) })
+    let c2 = tree.new_leaf(Style { size: Size.from_lengths(40.0, 20.0) })
+    let c3 = tree.new_leaf(Style { size: Size.from_lengths(40.0, 20.0) })
+
+    let repeated: Vec<TrackSizingFunction> = [TRACK_AUTO]
+    let cols: Vec<GridTemplateComponent> = [repeat_auto_fill(move repeated)]
+    let root = tree.new_with_children(
+        Style {
+            display: .GridLanes
+            size: Size { width: Dimension.length(120.0), height: DIM_AUTO }
+            grid_template_columns: move cols
+        },
+        [c1, c2, c3],
+    )?
+    tree.compute_layout_with_measure(root, Size.max_content_avail(), lanes_no_measure)?
+
+    let rl = tree.layout(root)?
+    lanes_assert_near(rl.size.width, 120.0)
+    lanes_assert_near(rl.size.height, 20.0)
+
+    match tree.detailed_layout_info(root) {
+        .GridLanes(info) => {
+            assert info.view().grid_template_columns(1.0) == "40px 40px 40px"
+        }
+        _ => { assert false }
+    }
+}

@@ -1,0 +1,449 @@
+namespace taffy
+
+priv fn make_zwsp_text(words: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..words.len() {
+        if i > 0 {
+            std.text.push_scalar(mut out, 0x200B)
+        }
+        out.push(words[i])
+    }
+    out
+}
+
+priv fn approx_eq(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.001
+}
+
+// ============================================================================
+// XML parser unit tests
+// ============================================================================
+
+test "xml: declaration, comments, self-closing, nested elements, attributes" {
+    let src: str = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!-- top-level comment -->
+        <test name="sample" use-rounding='true'>
+          <viewport width="max-content" height="100px"/>
+          <!-- inner comment -->
+          <input>
+            <div display="flex" width="200px">
+              <text>HHHH</text>
+              <div height="10px"/>
+            </div>
+          </input>
+        </test>
+        <!-- trailing comment -->
+        """
+    let doc = parse_xml(src)?
+    let root = doc.root_element()
+    assert root.is_element()
+    assert root.has_tag_name("test")
+    assert root.tag_name() == "test"
+    assert root.attr("name") == .Some("sample")
+    assert root.attr("use-rounding") == .Some("true")
+    assert root.attr("missing") == .None
+
+    let .Some(viewport) = root.find_element_child("viewport") else {
+        assert false
+        return
+    }
+    assert viewport.attr("width") == .Some("max-content")
+    assert viewport.attr("height") == .Some("100px")
+    assert viewport.first_element_child().is_none()
+    assert viewport.text().is_none()
+
+    let .Some(input) = root.find_element_child("input") else {
+        assert false
+        return
+    }
+    let .Some(outer) = input.first_element_child() else {
+        assert false
+        return
+    }
+    assert outer.tag_name() == "div"
+    assert outer.element_child_count() == 2
+    let .Some(text_el) = outer.first_element_child() else {
+        assert false
+        return
+    }
+    assert text_el.has_tag_name("text")
+    assert text_el.text() == .Some("HHHH")
+}
+
+test "xml: entities, numeric character refs, ZWSP, and CRLF normalization" {
+    let src: str = "<root a=\"&amp;&lt;&gt;&quot;&apos;\" b=\"a&#8203;b&#x200B;c\" c=\"x\r\ny\tz\">hello &amp; &lt;world&gt; &#8203; &#x200b;\r\nline2\rline3</root>"
+    let doc = parse_xml(src)?
+    let root = doc.root_element()
+
+    assert root.attr("a") == .Some("&<>\"'")
+
+    let expected_b: str = make_zwsp_text(["a", "b", "c"])
+    assert root.attr("b") == .Some(expected_b)
+
+    // XML 1.0 §3.3.3 normalizes CRLF, LF, TAB in attribute values to single space
+    assert root.attr("c") == .Some("x y z")
+
+    let expected_text: str = "hello & <world> "
+    std.text.push_scalar(mut expected_text, 0x200B)
+    expected_text.push(" ")
+    std.text.push_scalar(mut expected_text, 0x200B)
+    expected_text.push("\nline2\nline3")
+    assert root.text() == .Some(expected_text)
+}
+
+test "xml: empty element vs whitespace-only text element matches roxmltree" {
+    let doc = parse_xml("<root><a/><b/><c></c><d>\r\n   \r\n</d></root>")?
+    let root = doc.root_element()
+    let kids = root.children()
+    assert kids.len() == 4
+    // <a/> -> no text
+    assert kids[0].text().is_none()
+    // <c></c> -> no text
+    assert kids[2].text().is_none()
+    // <d>\r\n   \r\n</d> -> Some("\n   \n") so .trim() yields "" (not None!)
+    let .Some(d_text) = kids[3].text() else {
+        assert false
+        return
+    }
+    assert d_text == "\n   \n"
+    assert d_text.trim() == ""
+}
+
+test "xml: CDATA and UTF-8 BOM" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_byte(0xEF)
+    buf.push_byte(0xBB)
+    buf.push_byte(0xBF)
+    buf.push_str("<root>a<![CDATA[<b&c>\r\nd]]>e</root>")
+    let src: str = buf.to_str()?
+    let doc = parse_xml(src)?
+    let root = doc.root_element()
+    // CDATA merges with adjacent text, normalizing CRLF without decoding &
+    assert root.text() == .Some("a<b&c>\nde")
+}
+
+test "xml: rejects malformed inputs" {
+    let bad_cases: Vec<str> = [
+        ""
+        "   "
+        "<a></b>"
+        "<a><b></a>"
+        "<a attr=\"unterminated>"
+        "<a attr=\"1\" attr=\"2\"/>"
+        "<a><b/></a><c/>"
+        "<a>&unknown;</a>"
+        "<a>&#x;</a>"
+        "<a>&#0;</a>"
+        "<!-- unterminated"
+        "<!-- bad -- comment --><a/>"
+    ]
+    for src in bad_cases {
+        let res = try parse_xml(src)
+        assert res.is_err()
+    }
+}
+
+test "xml: parses ALL 7360 Taffy XML fixtures with 0 errors" {
+    provide { std.sys.SystemFs } {
+        let base_dir: str = "tests/xml"
+        let groups = std.sys.Fs.list(base_dir)?
+        let total_files: u64 = 0
+        let total_elements: u64 = 0
+        let total_zwsp_text_nodes: u64 = 0
+        let total_track_lists: u64 = 0
+        let total_writing_modes: u64 = 0
+        let total_ahem_measured: u64 = 0
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+        for g in groups {
+            if g.kind is .Dir {
+                let group_dir: str = std.path.join(base_dir, g.name)
+                let entries = std.sys.Fs.list(group_dir)?
+                for e in entries {
+                    if e.kind is .File && e.name.ends_with(".xml") {
+                        let path: str = std.path.join(group_dir, e.name)
+                        buf.clear()
+                        std.sys.Fs.read_into(path, mut buf)?
+                        let xml_str: str = buf.to_str()?
+                        let doc = parse_xml(xml_str)?
+                        let root = doc.root_element()
+                        assert root.has_tag_name("test")
+                        assert root.attr_view("name").is_some()
+                        assert root.find_element_child("viewport").is_some()
+                        let .Some(input_el) = root.find_element_child("input") else {
+                            assert false
+                            return
+                        }
+                        assert input_el.first_element_child().is_some()
+                        let .Some(exp_el) = root.find_element_child("expectations") else {
+                            assert false
+                            return
+                        }
+                        assert exp_el.first_element_child().is_some()
+
+                        total_files += 1
+                        total_elements += count_elements_recursive(root)
+                        total_zwsp_text_nodes += count_zwsp_text_recursive(input_el)
+                        total_track_lists += verify_track_lists_recursive(exp_el)?
+                        let wm_ahem = verify_input_measure_recursive(input_el)?
+                        total_writing_modes += wm_ahem.0
+                        total_ahem_measured += wm_ahem.1
+                    }
+                }
+            }
+        }
+
+        assert total_files == 7360
+        assert total_elements > 7360 * 5
+        assert total_zwsp_text_nodes >= 812
+        assert total_track_lists > 0
+        assert total_writing_modes > 0
+        assert total_ahem_measured > 0
+    }
+}
+
+priv fn verify_track_lists_recursive(node: XmlNode) -> u64 fails { std.Malformed } {
+    let count: u64 = 0
+    if node.is_element() {
+        if node.attr_view("resolved-rows") is .Some(rows) {
+            let _ = parse_track_list(rows)?
+            assert track_lists_match(rows, rows)?
+            count += 1
+        }
+        if node.attr_view("resolved-columns") is .Some(cols) {
+            let _ = parse_track_list(cols)?
+            assert track_lists_match(cols, cols)?
+            count += 1
+        }
+        for c in node.children() {
+            if c.is_element() {
+                count += verify_track_lists_recursive(c)?
+            }
+        }
+    }
+    count
+}
+
+priv fn verify_input_measure_recursive(node: XmlNode) -> (u64, u64) fails { std.Malformed } {
+    let wm_count: u64 = 0
+    let ahem_count: u64 = 0
+    if node.is_element() {
+        let wm: TestWritingMode = match node.attr_view("writing-mode") {
+            .Some(raw) => {
+                wm_count += 1
+                TestWritingMode.parse(raw)?
+            }
+            .None => TestWritingMode.default()
+        }
+        if node.first_element_child().is_none() {
+            if node.text_view() is .Some(raw_text) {
+                let ctx = TestNodeContext.ahem_text(raw_text.trim(), wm)
+                let sz = ctx.measure(
+                    TestKnownDimensions { width: .None, height: .None },
+                    TestAvailableSize { width: .MaxContent, height: .MaxContent },
+                )
+                assert !std.f32.is_nan(sz.width) && !std.f32.is_nan(sz.height)
+                assert sz.width >= 0.0 && sz.height >= 0.0
+                ahem_count += 1
+            }
+        } else {
+            for c in node.children() {
+                if c.is_element() {
+                    let sub = verify_input_measure_recursive(c)?
+                    wm_count += sub.0
+                    ahem_count += sub.1
+                }
+            }
+        }
+    }
+    (wm_count, ahem_count)
+}
+
+priv fn count_elements_recursive(node: XmlNode) -> u64 {
+    let total: u64 = if node.is_element() { 1 } else { 0 }
+    for c in node.children() {
+        if c.is_element() {
+            total += count_elements_recursive(c)
+        }
+    }
+    total
+}
+
+priv fn count_zwsp_text_recursive(node: XmlNode) -> u64 {
+    let total: u64 = 0
+    if node.is_text() {
+        if has_zwsp(node.text_val) {
+            total += 1
+        }
+    } else {
+        for c in node.children() {
+            total += count_zwsp_text_recursive(c)
+        }
+    }
+    total
+}
+
+priv fn has_zwsp(s: str) -> bool {
+    let len: u64 = s.len()
+    let i: u64 = 0
+    while i + 2 < len {
+        if s.byte(i) == 0xE2 && s.byte(i + 1) == 0x80 && s.byte(i + 2) == 0x8B {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ============================================================================
+// Ahem text & TestNodeContext unit tests
+// ============================================================================
+
+test "measure: writing mode parsing" {
+    assert TestWritingMode.parse("horizontal-tb")? is .Horizontal
+    assert TestWritingMode.parse("vertical-rl")? is .Vertical
+    assert TestWritingMode.parse("vertical-lr")? is .Vertical
+    assert (try TestWritingMode.parse("sideways")).is_err()
+}
+
+test "measure: ahem horizontal text min/max/definite/ZWSP wrapping" {
+    // 3 words of 4 glyphs each: "HHHH\u200BHHHH\u200BHHHH"
+    // min_line = 4 (40px), max_line = 12 (120px)
+    let txt: str = make_zwsp_text(["HHHH", "HHHH", "HHHH"])
+    let ctx = TestNodeContext.ahem_text(move txt, .Horizontal)
+    assert ctx.is_horizontal_ahem_text()
+
+    let none_known = TestKnownDimensions { width: .None, height: .None }
+
+    // MaxContent -> single line 120 x 10
+    let s_max = ctx.measure(none_known, TestAvailableSize { width: .MaxContent, height: .MaxContent })
+    assert approx_eq(s_max.width, 120.0)
+    assert approx_eq(s_max.height, 10.0)
+    assert ctx.count == 1
+
+    // MinContent -> 40 x 30 (3 lines of 4 glyphs)
+    let s_min = ctx.measure(none_known, TestAvailableSize { width: .MinContent, height: .MaxContent })
+    assert approx_eq(s_min.width, 40.0)
+    assert approx_eq(s_min.height, 30.0)
+    assert ctx.count == 2
+
+    // Definite(85px) -> fits 8 glyphs/line => line 1: 8, line 2: 4 => 85 x 20
+    let s_def = ctx.measure(none_known, TestAvailableSize { width: .Definite(85.0), height: .MaxContent })
+    assert approx_eq(s_def.width, 85.0)
+    assert approx_eq(s_def.height, 20.0)
+
+    // Definite(20px) < min_line (40px) -> clamped to 40px, 3 lines => 40 x 30
+    let s_small = ctx.measure(none_known, TestAvailableSize { width: .Definite(20.0), height: .MaxContent })
+    assert approx_eq(s_small.width, 40.0)
+    assert approx_eq(s_small.height, 30.0)
+
+    // Definite(200px) > max_line (120px) -> clamped to 120px, 1 line => 120 x 10
+    let s_wide = ctx.measure(none_known, TestAvailableSize { width: .Definite(200.0), height: .MaxContent })
+    assert approx_eq(s_wide.width, 120.0)
+    assert approx_eq(s_wide.height, 10.0)
+
+    // Both known -> short-circuits WITHOUT incrementing count
+    let prev_count: u64 = ctx.count
+    let s_known = ctx.measure(
+        TestKnownDimensions { width: .Some(55.0), height: .Some(25.0) },
+        TestAvailableSize { width: .MaxContent, height: .MaxContent },
+    )
+    assert approx_eq(s_known.width, 55.0)
+    assert approx_eq(s_known.height, 25.0)
+    assert ctx.count == prev_count
+}
+
+test "measure: ahem vertical text and empty text" {
+    let txt: str = make_zwsp_text(["HH", "HHHH", "HH"])
+    let ctx = TestNodeContext.ahem_text(move txt, .Vertical)
+    assert !ctx.is_horizontal_ahem_text()
+
+    let none_known = TestKnownDimensions { width: .None, height: .None }
+
+    // Vertical: inline axis is height, block axis is width
+    // MaxContent -> height = 80, width = 10
+    let s_max = ctx.measure(none_known, TestAvailableSize { width: .MaxContent, height: .MaxContent })
+    assert approx_eq(s_max.width, 10.0)
+    assert approx_eq(s_max.height, 80.0)
+
+    // MinContent -> height = 40 (longest word = 4), lines: [2], [4], [2] -> 3 lines => width = 30
+    let s_min = ctx.measure(none_known, TestAvailableSize { width: .MaxContent, height: .MinContent })
+    assert approx_eq(s_min.width, 30.0)
+    assert approx_eq(s_min.height, 40.0)
+
+    // Definite height 60px -> fits 6 glyphs => line 1: 2+4=6, line 2: 2 => width = 20, height = 60
+    let s_def = ctx.measure(none_known, TestAvailableSize { width: .MaxContent, height: .Definite(60.0) })
+    assert approx_eq(s_def.width, 20.0)
+    assert approx_eq(s_def.height, 60.0)
+
+    // Empty string "" (matches whitespace-only <text> trimmed to "" in 32 fixtures) -> 0 x 10
+    let empty_ctx = TestNodeContext.ahem_text("", .Horizontal)
+    let s_empty = empty_ctx.measure(none_known, TestAvailableSize { width: .MaxContent, height: .MaxContent })
+    assert approx_eq(s_empty.width, 0.0)
+    assert approx_eq(s_empty.height, 10.0)
+}
+
+test "measure: zero, fixed, aspect_ratio, and baselines" {
+    let none_known = TestKnownDimensions { width: .None, height: .None }
+    let max_avail = TestAvailableSize { width: .MaxContent, height: .MaxContent }
+
+    let z = TestNodeContext.zero()
+    let sz = z.measure(none_known, max_avail)
+    assert approx_eq(sz.width, 0.0)
+    assert approx_eq(sz.height, 0.0)
+
+    let fx = TestNodeContext.fixed(42.0, 17.5)
+    let sf = fx.measure(none_known, max_avail)
+    assert approx_eq(sf.width, 42.0)
+    assert approx_eq(sf.height, 17.5)
+
+    let ar = TestNodeContext.aspect_ratio(50.0, 2.0)
+    let sa1 = ar.measure(none_known, max_avail)
+    assert approx_eq(sa1.width, 50.0)
+    assert approx_eq(sa1.height, 100.0)
+    let sa2 = ar.measure(TestKnownDimensions { width: .Some(30.0), height: .None }, max_avail)
+    assert approx_eq(sa2.width, 30.0)
+    assert approx_eq(sa2.height, 60.0)
+
+    // Single-line Ahem (height 10, no padding/border): first = 8, last = 8
+    let b1 = compute_ahem_baselines(10.0, 0.0, 0.0, 0.0, 0.0)
+    assert approx_eq(b1.0, 8.0)
+    assert approx_eq(b1.1, 8.0)
+    // Two-line Ahem (height 20, pad top 4, bottom 2, border top 1, bottom 1): first = 13, last = 15
+    let b2 = compute_ahem_baselines(20.0, 4.0, 2.0, 1.0, 1.0)
+    assert approx_eq(b2.0, 13.0)
+    assert approx_eq(b2.1, 15.0)
+    // Clamped when output height is tiny: last >= first
+    let b3 = compute_ahem_baselines(4.0, 5.0, 5.0, 0.0, 0.0)
+    assert approx_eq(b3.0, 13.0)
+    assert approx_eq(b3.1, 13.0)
+}
+
+// ============================================================================
+// Resolved track list tests
+// ============================================================================
+
+test "track_list: parse_track_list and track_lists_match" {
+    assert parse_track_list("none")?.is_empty()
+    assert parse_track_list("  none  ")?.is_empty()
+
+    let toks = parse_track_list("[foo] 10px 20.5px [bar baz] 0px")?
+    assert toks.len() == 5
+    assert toks[0] == .Names(["foo"])
+    assert toks[1] == .Size(10.0)
+    assert toks[2] == .Size(20.5)
+    assert toks[3] == .Names(["bar", "baz"])
+    assert toks[4] == .Size(0.0)
+
+    assert track_lists_match("none", "none")?
+    assert track_lists_match("[a] 10px 20.04px [b c]", "[a] 10.05px 20px [b c]")?
+    assert !track_lists_match("[a] 10px", "[a] 10.2px")?
+    assert !track_lists_match("[a] 10px", "[b] 10px")?
+    assert !track_lists_match("10px 20px", "10px")?
+
+    // Malformed track lists fail with std.Malformed
+    assert (try parse_track_list("[unterminated 10px")).is_err()
+    assert (try parse_track_list("10em")).is_err()
+    assert (try parse_track_list("abcpx")).is_err()
+}

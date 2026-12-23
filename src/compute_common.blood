@@ -1,0 +1,848 @@
+namespace taffy
+
+// ---------------------------------------------------------------------------
+// Common alignment helpers (exact port of src/compute/common/alignment.rs)
+// ---------------------------------------------------------------------------
+
+/// The first baseline of a child box (measured from the top of its border box) as used for
+/// baseline alignment and container baseline computation.
+///
+/// Scroll containers clamp their baseline to `[0, height]` and synthesize `height` when absent.
+pub fn child_first_baseline(first_baseline: Option<f32>, height: f32, overflow_y: Overflow) -> Option<f32> {
+    if overflow_y.is_scroll_container() {
+        .Some(f32_max(0.0, f32_min(first_baseline ?? height, height)))
+    } else {
+        first_baseline
+    }
+}
+
+/// Resolve the `safe`/`unsafe` overflow-position fallback for self-level alignment (`align-self`,
+/// `justify-self`, OOF items).
+pub fn resolve_self_alignment_safety(alignment: AlignItems, overflows: bool) -> AlignItemsKeyword {
+    if alignment.safety is .Safe && overflows {
+        .Start
+    } else {
+        alignment.keyword
+    }
+}
+
+/// Resolve spec-defined fallbacks for `AlignContent`, returning the bare `AlignContentKeyword`.
+pub fn apply_alignment_fallback(
+    free_space: f32,
+    num_items: u64,
+    alignment_mode: AlignContent,
+) -> AlignContentKeyword {
+    assert !(alignment_mode.keyword is .Normal)
+    let keyword: AlignContentKeyword = match alignment_mode.keyword {
+        .Normal => .Stretch
+        kw => kw
+    }
+    let is_safe: bool = alignment_mode.safety is .Safe
+
+    if num_items <= 1 || free_space <= 0.0 {
+        match keyword {
+            .Stretch => {
+                keyword = .FlexStart
+            }
+            .SpaceBetween => {
+                keyword = .FlexStart
+                is_safe = true
+            }
+            .SpaceAround | .SpaceEvenly => {
+                keyword = .Center
+                is_safe = true
+            }
+            _ => {}
+        }
+    }
+
+    if free_space <= 0.0 && is_safe {
+        keyword = .Start
+    }
+
+    keyword
+}
+
+/// Whether `compute_alignment_offset` is computing the leading offset (`First`) or the
+/// inter-item gap/spacing offset (`Subsequent`).
+@derive(Copy, Eq)
+pub enum AlignmentPosition {
+    First
+    Subsequent
+}
+
+/// Generic content alignment offset shared by Flexbox, Grid, and Block `align-content`.
+pub fn compute_alignment_offset(
+    free_space: f32,
+    num_items: u64,
+    gap: f32,
+    alignment_mode: AlignContentKeyword,
+    layout_is_flex_reversed: bool,
+    position: AlignmentPosition,
+) -> f32 {
+    if position is .First {
+        match alignment_mode {
+            .Start => 0.0
+            .FlexStart => if layout_is_flex_reversed { free_space } else { 0.0 }
+            .End => free_space
+            .FlexEnd => if layout_is_flex_reversed { 0.0 } else { free_space }
+            .Center => free_space / 2.0
+            .Normal | .Stretch => 0.0
+            .SpaceBetween => 0.0
+            .SpaceAround => {
+                if free_space >= 0.0 {
+                    (free_space / num_items.to_f32()) / 2.0
+                } else {
+                    free_space / 2.0
+                }
+            }
+            .SpaceEvenly => {
+                if free_space >= 0.0 {
+                    free_space / (num_items + 1).to_f32()
+                } else {
+                    free_space / 2.0
+                }
+            }
+        }
+    } else {
+        let pos_free = f32_max(free_space, 0.0)
+        gap + match alignment_mode {
+            .Start | .FlexStart | .End | .FlexEnd | .Center | .Normal | .Stretch => 0.0
+            .SpaceBetween => pos_free / (num_items - 1).to_f32()
+            .SpaceAround => pos_free / num_items.to_f32()
+            .SpaceEvenly => pos_free / (num_items + 1).to_f32()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Common scrollable overflow helpers (exact port of src/compute/common/scrollable_overflow.rs)
+// ---------------------------------------------------------------------------
+
+/// Container geometry shared by its children's scrollable overflow contributions.
+@derive(Copy, Eq)
+pub struct ScrollableOverflowContainer {
+    pub parent_is_scroll_container: bool
+    pub parent_size: Size<f32>
+    pub reversed: Point<bool>
+    pub padding: Rect<f32>
+}
+
+/// Determine the rectangle that a child node contributes to its parent's scrollable overflow rect.
+pub fn compute_scrollable_overflow_contribution(
+    location: Point<f32>,
+    size: Size<f32>,
+    scrollable_overflow_rect: Rect<f32>,
+    border: Rect<f32>,
+    overflow: Point<Overflow>,
+    contain: Contain,
+    container: ScrollableOverflowContainer,
+    margin: Rect<f32>,
+) -> Rect<f32> {
+    let shifted = Rect {
+        left: scrollable_overflow_rect.left + border.left
+        right: scrollable_overflow_rect.right + border.left
+        top: scrollable_overflow_rect.top + border.top
+        bottom: scrollable_overflow_rect.bottom + border.top
+    }
+    let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container()
+    let overflow_is_contained = contain.contains_scrollable_overflow()
+    let propagates_x = !is_scroll_container && !overflow_is_contained && (overflow.x is .Visible)
+    let propagates_y = !is_scroll_container && !overflow_is_contained && (overflow.y is .Visible)
+    let end_w = if propagates_x { f32_max(size.width, shifted.right) } else { size.width }
+    let end_h = if propagates_y { f32_max(size.height, shifted.bottom) } else { size.height }
+    if end_w <= 0.0 || end_h <= 0.0 {
+        return RECT_ZERO
+    }
+    let start_x = if propagates_x { f32_min(0.0, shifted.left) } else { 0.0 }
+    let start_y = if propagates_y { f32_min(0.0, shifted.top) } else { 0.0 }
+    let contribution = Rect {
+        left: location.x + start_x
+        right: location.x + end_w
+        top: location.y + start_y
+        bottom: location.y + end_h
+    }
+    let unreachable_x = if container.reversed.x {
+        contribution.left >= container.parent_size.width
+    } else {
+        contribution.right <= 0.0
+    }
+    let unreachable_y = if container.reversed.y {
+        contribution.top >= container.parent_size.height
+    } else {
+        contribution.bottom <= 0.0
+    }
+    if container.parent_is_scroll_container && (unreachable_x || unreachable_y) {
+        return RECT_ZERO
+    }
+    if container.parent_is_scroll_container {
+        let padded = contribution
+        if container.reversed.x {
+            padded.left = f32_min(padded.left, location.x - f32_max(0.0, container.padding.left + margin.left))
+        } else {
+            padded.right = f32_max(padded.right, location.x + size.width + f32_max(0.0, container.padding.right + margin.right))
+        }
+        if container.reversed.y {
+            padded.top = f32_min(padded.top, location.y - f32_max(0.0, container.padding.top + margin.top))
+        } else {
+            padded.bottom = f32_max(padded.bottom, location.y + size.height + f32_max(0.0, container.padding.bottom + margin.bottom))
+        }
+        padded
+    } else {
+        contribution
+    }
+}
+
+/// Pack an algorithm's physical overflow accumulator and clip unreachable overflow for scroll containers.
+pub fn finalize_scrollable_overflow(
+    rect: Rect<f32>,
+    size: Size<f32>,
+    reversed: Point<bool>,
+    is_scroll_container: bool,
+) -> ScrollableOverflow {
+    let clamped_w = f32_max(size.width, 0.0)
+    let clamped_h = f32_max(size.height, 0.0)
+    let r = rect
+    let rev = if is_scroll_container {
+        if reversed.x {
+            r.right = f32_min(r.right, clamped_w)
+        } else {
+            r.left = 0.0
+        }
+        if reversed.y {
+            r.bottom = f32_min(r.bottom, clamped_h)
+        } else {
+            r.top = 0.0
+        }
+        reversed
+    } else {
+        Point { x: false, y: false }
+    }
+    ScrollableOverflow.new(r, rev)
+}
+
+// ---------------------------------------------------------------------------
+// Common sizing keyword helpers (exact port of src/compute/common/sizing_keyword.rs)
+// ---------------------------------------------------------------------------
+
+/// How a CSS sizing keyword resolves to a used size.
+@derive(Copy, Eq)
+pub enum SizingKeywordResolution {
+    Measure(AvailableSpace)
+    Exact(f32)
+}
+
+/// Resolve an item's size style in one axis if it is a sizing keyword (`min-content`,
+/// `max-content`, `fit-content`, `fit-content(...)`, or `stretch`).
+pub fn resolve_sizing_keyword(
+    style: Dimension,
+    stretch_size: Option<f32>,
+    percent_resolution_basis: Option<f32>,
+    calc_resolver: (CalcHandle, f32) -> f32,
+) -> Option<SizingKeywordResolution> {
+    let t = style.tag()
+    if t == COMPACT_MIN_CONTENT_TAG {
+        .Some(.Measure(.MinContent))
+    } else if t == COMPACT_MAX_CONTENT_TAG {
+        .Some(.Measure(.MaxContent))
+    } else if t == COMPACT_FIT_CONTENT_PX_TAG {
+        .Some(.Measure(.Definite(style.value())))
+    } else if t == COMPACT_FIT_CONTENT_PERCENT_TAG {
+        match percent_resolution_basis {
+            .Some(basis) => .Some(.Measure(.Definite(basis * style.value())))
+            .None => .None
+        }
+    } else if t == COMPACT_FIT_CONTENT_KEYWORD_TAG {
+        match stretch_size {
+            .Some(sz) => .Some(.Measure(.Definite(sz)))
+            .None => .None
+        }
+    } else if style.is_fit_content_calc() {
+        match percent_resolution_basis {
+            .Some(basis) => .Some(.Measure(.Definite(calc_resolver(style.calc_value(), basis))))
+            .None => .None
+        }
+    } else if t == COMPACT_STRETCH_TAG {
+        match stretch_size {
+            .Some(sz) => .Some(.Exact(sz))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Output of `resolve_absolute_sizing_keywords`.
+@derive(Copy, Eq)
+pub struct AbsoluteSizingKeywordsOutput {
+    pub height_is_measured: bool
+}
+
+/// Resolve sizing keywords on an absolutely positioned item, filling in `known_dimensions`.
+pub fn resolve_absolute_sizing_keywords<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node: NodeId,
+    mut known_dimensions: Size<Option<f32>>,
+    size_style: Size<Dimension>,
+    area_size: Size<f32>,
+    inset: Rect<Option<f32>>,
+    margin: Rect<Option<f32>>,
+    sizing_mode: SizingMode,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> AbsoluteSizingKeywordsOutput {
+    let stretch_size = Size {
+        width: f32_max(
+            area_size.width
+                - (inset.left ?? 0.0)
+                - (inset.right ?? 0.0)
+                - (margin.left ?? 0.0)
+                - (margin.right ?? 0.0),
+            0.0,
+        )
+        height: f32_max(
+            area_size.height
+                - (inset.top ?? 0.0)
+                - (inset.bottom ?? 0.0)
+                - (margin.top ?? 0.0)
+                - (margin.bottom ?? 0.0),
+            0.0,
+        )
+    }
+
+    let keyword_width: Option<SizingKeywordResolution> = if known_dimensions.width.is_none() {
+        resolve_sizing_keyword(
+            size_style.width,
+            .Some(stretch_size.width),
+            .Some(area_size.width),
+            { val, basis => tree.calc(val, basis) },
+        )
+    } else {
+        .None
+    }
+    let keyword_height: Option<SizingKeywordResolution> = if known_dimensions.height.is_none() {
+        resolve_sizing_keyword(
+            size_style.height,
+            .Some(stretch_size.height),
+            .Some(area_size.height),
+            { val, basis => tree.calc(val, basis) },
+        )
+    } else {
+        .None
+    }
+
+    let height_is_measured = keyword_height is .Some(.Measure(_))
+
+    match (keyword_width, keyword_height) {
+        (.Some(.Measure(available_width)), .Some(.Measure(available_height))) => {
+            let measured = tree.measure_child_size_both(
+                node,
+                SIZE_NONE,
+                Size { width: .Some(area_size.width), height: .Some(area_size.height) },
+                Size { width: available_width, height: available_height },
+                sizing_mode,
+                LINE_FALSE,
+                measure,
+            )
+            known_dimensions = Size { width: .Some(measured.width), height: .Some(measured.height) }
+        }
+        (kw, kh) => {
+            if kw is .Some(res) {
+                let w: f32 = match res {
+                    .Exact(width) => width
+                    .Measure(available_width) => tree.measure_child_size(
+                        node,
+                        known_dimensions,
+                        Size { width: .Some(area_size.width), height: .Some(area_size.height) },
+                        Size { width: available_width, height: .Definite(stretch_size.height) },
+                        sizing_mode,
+                        .Horizontal,
+                        LINE_FALSE,
+                        measure,
+                    )
+                }
+                known_dimensions.width = .Some(w)
+            }
+            if kh is .Some(res) {
+                let h: f32 = match res {
+                    .Exact(height) => height
+                    .Measure(available_height) => {
+                        let w_avail: AvailableSpace = match known_dimensions.width {
+                            .Some(w) => .Definite(w)
+                            .None => .Definite(stretch_size.width)
+                        }
+                        tree.measure_child_size(
+                            node,
+                            known_dimensions,
+                            Size { width: .Some(area_size.width), height: .Some(area_size.height) },
+                            Size { width: w_avail, height: available_height },
+                            sizing_mode,
+                            .Vertical,
+                            LINE_FALSE,
+                            measure,
+                        )
+                    }
+                }
+                known_dimensions.height = .Some(h)
+            }
+        }
+    }
+
+    AbsoluteSizingKeywordsOutput { height_is_measured }
+}
+
+// ---------------------------------------------------------------------------
+// Leaf layout (exact port of src/compute/leaf.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct LeafSizing {
+    pub min_size: Size<Option<f32>>
+    pub max_size: Size<Option<f32>>
+    pub padding_border: Size<f32>
+    pub box_sizing_adjustment: Size<f32>
+    pub aspect_ratio: Option<f32>
+}
+
+priv fn LeafSizing.clamp_width(ls: LeafSizing, width: f32) -> f32 {
+    f32_max(f32_maybe_clamp(width, ls.min_size.width, ls.max_size.width), ls.padding_border.width)
+}
+
+priv fn LeafSizing.clamp_height(ls: LeafSizing, height: f32) -> f32 {
+    f32_max(f32_maybe_clamp(height, ls.min_size.height, ls.max_size.height), ls.padding_border.height)
+}
+
+priv fn LeafSizing.height_from_width(ls: LeafSizing, width: f32, ratio: f32) -> f32 {
+    (width - ls.box_sizing_adjustment.width) / ratio + ls.box_sizing_adjustment.height
+}
+
+priv fn LeafSizing.preferred_size(
+    ls: LeafSizing,
+    known_dimensions: Size<Option<f32>>,
+    style_size: Size<Option<f32>>,
+) -> Size<Option<f32>> {
+    let size = known_dimensions.or(style_size)
+    let .Some(ratio) = ls.aspect_ratio else { return size }
+    match (size.width, size.height) {
+        (.Some(width), .None) if style_size.width.is_some() => {
+            Size { width: size.width, height: .Some(ls.height_from_width(ls.clamp_width(width), ratio)) }
+        }
+        (.None, .Some(height)) if style_size.height.is_some() => {
+            let h = ls.clamp_height(height) - ls.box_sizing_adjustment.height
+            Size { width: .Some(h * ratio + ls.box_sizing_adjustment.width), height: size.height }
+        }
+        _ => size
+    }
+}
+
+priv fn LeafSizing.used_size(ls: LeafSizing, preferred: Size<Option<f32>>, measured: Size<f32>) -> Size<f32> {
+    let width = ls.clamp_width(preferred.width ?? measured.width)
+    let height: f32 = match (preferred.height, ls.aspect_ratio) {
+        (.Some(h), _) => h
+        (.None, .Some(ratio)) => f32_max(measured.height, ls.height_from_width(width, ratio))
+        (.None, .None) => measured.height
+    }
+    Size { width, height: ls.clamp_height(height) }
+}
+
+/// Compute the size of a leaf node (node with no children).
+pub fn compute_leaf_layout(
+    inputs: LayoutInput,
+    style: Style,
+    resolve_calc_value: (CalcHandle, f32) -> f32,
+    measure_function: (Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>,
+) -> LayoutOutput {
+    let known_dimensions = inputs.known_dimensions
+    let parent_size = inputs.parent_size
+    let available_space = inputs.available_space
+    let sizing_mode = inputs.sizing_mode
+    let run_mode = inputs.run_mode
+
+    let padding = rect_lp_resolve_or_zero_opt(style.padding, parent_size.width, resolve_calc_value)
+    let border = rect_lp_resolve_or_zero_opt(style.border, parent_size.width, resolve_calc_value)
+    let padding_border = padding.add(border)
+    let pb_sum = padding_border.sum_axes()
+    let box_sizing_adjustment = if style.box_sizing is .ContentBox { pb_sum } else { SIZE_ZERO }
+
+    let style_size: Size<Option<f32>> = SIZE_NONE
+    let node_min_size: Size<Option<f32>> = SIZE_NONE
+    let node_max_size: Size<Option<f32>> = SIZE_NONE
+    let aspect_ratio: Option<f32> = .None
+    if sizing_mode is .InherentSize {
+        aspect_ratio = style.aspect_ratio
+        style_size = size_opt_maybe_add_f32(
+            size_dim_maybe_resolve(style.size, parent_size, resolve_calc_value),
+            box_sizing_adjustment,
+        )
+        node_min_size = size_opt_maybe_add_f32(
+            size_lpa_maybe_resolve(style.min_size, parent_size, resolve_calc_value).maybe_apply_aspect_ratio(aspect_ratio),
+            box_sizing_adjustment,
+        )
+        node_max_size = size_opt_maybe_add_f32(
+            size_lpa_maybe_resolve(style.max_size, parent_size, resolve_calc_value),
+            box_sizing_adjustment,
+        )
+    }
+
+    let sizing = LeafSizing {
+        min_size: node_min_size
+        max_size: node_max_size
+        padding_border: pb_sum
+        box_sizing_adjustment
+        aspect_ratio
+    }
+    let node_size = sizing.preferred_size(known_dimensions, style_size)
+
+    // Scrollbar gutters are transposed (vertical scrolling reserves horizontal gutter).
+    let scrollbar_gutter = Point {
+        x: if style.overflow.y is .Scroll { style.scrollbar_width } else { 0.0 }
+        y: if style.overflow.x is .Scroll { style.scrollbar_width } else { 0.0 }
+    }
+    let content_box_inset = Rect {
+        left: padding_border.left
+        right: padding_border.right + scrollbar_gutter.x
+        top: padding_border.top
+        bottom: padding_border.bottom + scrollbar_gutter.y
+    }
+
+    let node_h_pos = match node_size.height {
+        .Some(h) if h > 0.0 => true
+        _ => false
+    }
+    let min_h_pos = match node_min_size.height {
+        .Some(h) if h > 0.0 => true
+        _ => false
+    }
+    let has_styles_preventing_being_collapsed_through = !style.is_block()
+        || style.overflow.x.is_scroll_container()
+        || style.overflow.y.is_scroll_container()
+        || style.position.is_out_of_flow()
+        || style.contain.establishes_independent_formatting_context()
+        || padding.top > 0.0
+        || padding.bottom > 0.0
+        || border.top > 0.0
+        || border.bottom > 0.0
+        || node_h_pos
+        || min_h_pos
+
+    if run_mode is .ComputeSize && has_styles_preventing_being_collapsed_through && node_size.both_axis_defined() {
+        return LayoutOutput.from_outer_size(sizing.used_size(node_size, SIZE_ZERO))
+    }
+
+    let avail_w = available_space.width.maybe_set(node_size.width).map_definite_value { sz =>
+        f32_maybe_clamp(sz, node_min_size.width, node_max_size.width) - content_box_inset.horizontal_axis_sum()
+    }
+    let avail_h = available_space.height.maybe_set(node_size.height).map_definite_value { sz =>
+        f32_maybe_clamp(sz, node_min_size.height, node_max_size.height) - content_box_inset.vertical_axis_sum()
+    }
+    let measure_known = match run_mode {
+        .ComputeSize => known_dimensions
+        .PerformLayout => SIZE_NONE
+        .PerformHiddenLayout => {
+            assert false
+            SIZE_NONE
+        }
+    }
+
+    let measured_size = measure_function(measure_known, Size { width: avail_w, height: avail_h })
+    let size = sizing.used_size(node_size, measured_size.add(content_box_inset.sum_axes()))
+
+    let is_scroll_container = style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container()
+    let is_rtl = style.direction.is_rtl()
+    let start_padding = if is_rtl { padding.right } else { padding.left }
+    let end_padding = if is_rtl { padding.left } else { padding.right }
+    let client_width = f32_max(0.0, size.width - border.horizontal_axis_sum() - scrollbar_gutter.x)
+    let content_end = start_padding + measured_size.width + (if is_scroll_container { end_padding } else { 0.0 })
+    let rect = Rect {
+        left: if is_rtl { f32_min(client_width - content_end, 0.0) } else { 0.0 }
+        right: if is_rtl { client_width } else { content_end }
+        top: 0.0
+        bottom: padding.top + measured_size.height + (if is_scroll_container { padding.bottom } else { 0.0 })
+    }
+    let scrollable_overflow_rect = finalize_scrollable_overflow(
+        rect,
+        size.sub(border.sum_axes()).sub(Size { width: scrollbar_gutter.x, height: scrollbar_gutter.y }),
+        Point { x: is_rtl, y: false },
+        is_scroll_container,
+    )
+
+    LayoutOutput {
+        size
+        scrollable_overflow_rect
+        baselines: BASELINES_NONE
+        top_margin: COLLAPSIBLE_MARGIN_ZERO
+        bottom_margin: COLLAPSIBLE_MARGIN_ZERO
+        margins_can_collapse_through: !has_styles_preventing_being_collapsed_through
+            && size.height == 0.0
+            && measured_size.height == 0.0
+        oof_candidates: OofCandidates.new()
+        oof_positioning_area: .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cached, Hidden, and Root layout (exact port of src/compute/mod.rs)
+// ---------------------------------------------------------------------------
+
+/// Look up cached layout for `(node, inputs)`, computing and storing via `compute_uncached` on miss.
+pub fn compute_cached_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node: NodeId,
+    inputs: LayoutInput,
+    compute_uncached: (mut TaffyTree<Ctx>, NodeId, LayoutInput) -> LayoutOutput,
+) -> LayoutOutput {
+    if tree.cache_get(node, inputs) is .Some(cached) {
+        return cached
+    }
+    let computed = compute_uncached(mut tree, node, inputs)
+    tree.cache_store(node, inputs, computed.clone())
+    computed
+}
+
+/// Lay out a hidden (`display: none`) node and all of its descendants with zero size at origin.
+pub fn compute_hidden_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node: NodeId,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> LayoutOutput {
+    tree.cache_clear(node)
+    tree.set_unrounded_layout(node, Layout.with_order(0))
+
+    let count = tree.child_count(node)
+    for index in 0..count {
+        let child_id = tree.get_child_id(node, index)
+        let _ = tree.compute_child_layout(child_id, LAYOUT_INPUT_HIDDEN, measure)
+    }
+
+    LayoutOutput.hidden()
+}
+
+/// Lay out an in-flow (or `position: relative`) root node against `available_space`.
+priv fn compute_in_flow_root_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    root: NodeId,
+    available_space: Size<AvailableSpace>,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> (Layout, OofCandidates, bool) {
+    let known_dimensions: Size<Option<f32>> = SIZE_NONE
+    let parent_size = available_space.into_options()
+
+    let root_margin = {
+        let style: view Style = tree.get_style(root)
+        rect_lpa_resolve_or_zero_opt(style.margin, parent_size.width, { val, basis => tree.calc(val, basis) })
+    }
+    let root_available_space = size_avail_maybe_max_f32(
+        size_avail_maybe_sub_f32(available_space, root_margin.sum_axes()),
+        SIZE_ZERO,
+    )
+
+    let is_block = tree.get_style(root).is_block()
+    if is_block {
+        let style: view Style = tree.get_style(root)
+        let aspect_ratio = style.aspect_ratio
+        let padding = rect_lp_resolve_or_zero_opt(style.padding, parent_size.width, { val, basis => tree.calc(val, basis) })
+        let border = rect_lp_resolve_or_zero_opt(style.border, parent_size.width, { val, basis => tree.calc(val, basis) })
+        let padding_border_size = padding.add(border).sum_axes()
+        let box_sizing_adjustment = if style.box_sizing is .ContentBox { padding_border_size } else { SIZE_ZERO }
+
+        let min_size = size_opt_maybe_add_f32(
+            size_lpa_maybe_resolve(style.min_size, parent_size, { val, basis => tree.calc(val, basis) })
+                .maybe_apply_aspect_ratio(aspect_ratio),
+            box_sizing_adjustment,
+        )
+        let max_size = size_opt_maybe_add_f32(
+            size_lpa_maybe_resolve(style.max_size, parent_size, { val, basis => tree.calc(val, basis) })
+                .maybe_apply_aspect_ratio(aspect_ratio),
+            box_sizing_adjustment,
+        )
+        let clamped_style_size = size_opt_maybe_clamp(
+            size_opt_maybe_add_f32(
+                size_dim_maybe_resolve(style.size, parent_size, { val, basis => tree.calc(val, basis) })
+                    .maybe_apply_aspect_ratio(aspect_ratio),
+                box_sizing_adjustment,
+            ),
+            min_size,
+            max_size,
+        )
+
+        let min_max_definite_size: Size<Option<f32>> = Size {
+            width: match (min_size.width, max_size.width) {
+                (.Some(lo), .Some(hi)) if hi <= lo => .Some(lo)
+                _ => .None
+            }
+            height: match (min_size.height, max_size.height) {
+                (.Some(lo), .Some(hi)) if hi <= lo => .Some(lo)
+                _ => .None
+            }
+        }
+        let available_space_based_size = Size { width: root_available_space.width.into_option(), height: .None }
+
+        known_dimensions = size_opt_maybe_max_f32(
+            known_dimensions
+                .or(min_max_definite_size)
+                .or(clamped_style_size)
+                .or(available_space_based_size),
+            padding_border_size,
+        )
+    }
+
+    let inputs = LayoutInput {
+        known_dimensions
+        known_dimensions_are_definite: SIZE_TRUE
+        parent_size
+        available_space: root_available_space
+        sizing_mode: .InherentSize
+        axis: .Both
+        run_mode: .PerformLayout
+        vertical_margins_are_collapsible: LINE_FALSE
+    }
+    let root_is_cached = tree.cache_has(root, inputs)
+
+    let output = tree.compute_child_layout(root, inputs, measure)
+
+    let style: view Style = tree.get_style(root)
+    let padding = rect_lp_resolve_or_zero_opt(style.padding, parent_size.width, { val, basis => tree.calc(val, basis) })
+    let border = rect_lp_resolve_or_zero_opt(style.border, parent_size.width, { val, basis => tree.calc(val, basis) })
+    let margin = rect_lpa_resolve_or_zero_opt(style.margin, parent_size.width, { val, basis => tree.calc(val, basis) })
+    let scrollbar_size = Size {
+        width: if style.overflow.y is .Scroll { style.scrollbar_width } else { 0.0 }
+        height: if style.overflow.x is .Scroll { style.scrollbar_width } else { 0.0 }
+    }
+    let is_rtl = style.direction.is_rtl()
+
+    let loc_x: f32 = match (is_rtl, parent_size.width) {
+        (true, .Some(available_width)) => available_width - output.size.width - margin.right
+        _ => margin.left
+    }
+    let location = Point { x: loc_x, y: margin.top }
+
+    if style.position is .Relative {
+        let inset = style.inset
+        let left = inset.left.maybe_resolve(parent_size.width, { val, basis => tree.calc(val, basis) })
+        let right = inset.right.maybe_resolve(parent_size.width, { val, basis => tree.calc(val, basis) })
+        let top = inset.top.maybe_resolve(parent_size.height, { val, basis => tree.calc(val, basis) })
+        let bottom = inset.bottom.maybe_resolve(parent_size.height, { val, basis => tree.calc(val, basis) })
+        let neg_right: Option<f32> = match right {
+            .Some(r) => .Some(-r)
+            .None => .None
+        }
+        let neg_bottom: Option<f32> = match bottom {
+            .Some(b) => .Some(-b)
+            .None => .None
+        }
+        location.x += if is_rtl {
+            opt_or(neg_right, left) ?? 0.0
+        } else {
+            opt_or(left, neg_right) ?? 0.0
+        }
+        location.y += opt_or(top, neg_bottom) ?? 0.0
+    }
+
+    let layout = Layout {
+        order: 0
+        location
+        size: output.size
+        scrollable_overflow_rect: output.scrollable_overflow_rect
+        scrollbar_size
+        padding
+        border
+        margin
+    }
+    tree.set_unrounded_layout(root, layout)
+
+    (layout, output.oof_candidates.take(), root_is_cached)
+}
+
+/// Compute layout for the root node of `tree` against viewport `available_space`.
+pub fn compute_root_layout<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    root: NodeId,
+    available_space: Size<AvailableSpace>,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) {
+    let position = tree.get_style(root).position
+    let direction = tree.get_style(root).direction
+
+    let icb_size = available_space.into_options()
+    let oof_root_area: Option<Size<f32>> = match (position.is_out_of_flow(), icb_size.width, icb_size.height) {
+        (true, .Some(width), .Some(height)) => .Some(Size { width, height })
+        _ => .None
+    }
+
+    let (layout, candidates, root_is_cached) = match oof_root_area {
+        .Some(area_size) => {
+            let start = if direction.is_rtl() { area_size.width } else { 0.0 }
+            let end = start
+            let edge: AxisStaticEdge = if direction.is_rtl() { .End } else { .Start }
+            let candidate = OofCandidate {
+                node: root
+                order: 0
+                position
+                static_position: Point {
+                    x: AxisStaticPosition {
+                        area: Line { start, end }
+                        align: AxisStaticAlign.from_keyword(edge)
+                    }
+                    y: AxisStaticPosition.from_edge(0.0, .Start)
+                }
+            }
+            let res = layout_oof_box(
+                mut tree,
+                candidate,
+                area_size,
+                POINT_ZERO,
+                direction,
+                Point { x: Overflow.Visible, y: Overflow.Visible },
+                .None,
+                measure,
+            )
+            (res.layout, move res.surfaced, res.was_cached)
+        }
+        .None => compute_in_flow_root_layout(mut tree, root, available_space, measure)
+    }
+
+    if !candidates.is_empty() {
+        let overflow = tree.get_style(root).overflow
+
+        let area_inset = layout.border.add(Rect {
+            left: 0.0
+            right: layout.scrollbar_size.width
+            top: 0.0
+            bottom: layout.scrollbar_size.height
+        })
+        let root_padding_box_size = layout.size.sub(Size {
+            width: area_inset.horizontal_axis_sum()
+            height: area_inset.vertical_axis_sum()
+        })
+        let (area_width, area_x) = match icb_size.width {
+            .Some(w) => (f32_max(0.0, w - layout.scrollbar_size.width), -layout.location.x)
+            .None => (root_padding_box_size.width, area_inset.left)
+        }
+        let (area_height, area_y) = match icb_size.height {
+            .Some(h) => (f32_max(0.0, h - layout.scrollbar_size.height), -layout.location.y)
+            .None => (root_padding_box_size.height, area_inset.top)
+        }
+        let area_size = Size { width: area_width, height: area_height }
+        let area_offset = Point { x: area_x, y: area_y }
+
+        let hoisted: Vec<NodeId> = []
+        let unclaimed = OofCandidates.new()
+        let _ = perform_oof_layout(
+            mut tree,
+            root,
+            candidates.as_slice(),
+            area_size,
+            area_offset,
+            direction,
+            CB_CLAIMS_ALL,
+            overflow,
+            Point { x: direction.is_rtl(), y: false },
+            mut hoisted,
+            mut unclaimed,
+            measure,
+        )
+        assert unclaimed.is_empty()
+        if !root_is_cached {
+            tree.add_hoisted_children(root, hoisted.view_of())
+        }
+    }
+}

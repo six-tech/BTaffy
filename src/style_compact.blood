@@ -1,0 +1,761 @@
+namespace taffy
+
+/// An opaque 64-bit handle to a `calc()` expression, stored inside a `CompactLength`.
+/// Must be non-zero and have its low 3 bits clear (8-byte aligned / shifted by 3).
+@derive(Copy, Eq)
+pub struct CalcHandle {
+    pub bits: u64
+}
+
+/// Create a `CalcHandle` from raw 64-bit integer bits.
+pub fn CalcHandle.from_bits(bits: u64) -> CalcHandle {
+    CalcHandle { bits }
+}
+
+/// Get the handle's raw 64-bit integer bits.
+pub fn CalcHandle.to_bits(h: CalcHandle) -> u64 {
+    h.bits
+}
+
+/// Encode a 0-based `CalcPool` node index into a valid non-zero, 8-byte-aligned `CalcHandle`.
+pub fn CalcHandle.from_index(index: u32) -> CalcHandle {
+    CalcHandle { bits: (index.to_u64() + 1) << 3 }
+}
+
+/// Decode a `CalcPool` node index from a `CalcHandle` produced by `CalcHandle.from_index`.
+pub fn CalcHandle.to_index(h: CalcHandle) -> u32 {
+    ((h.bits >> 3) - 1).to_u32()
+}
+
+/// Expression node for CSS `calc()`, `min()`, `max()`, and `clamp()` evaluation.
+@derive(Copy, Eq)
+pub enum CalcOp {
+    /// Absolute pixel length
+    Px(f32)
+    /// Percentage factor (in `[0.0, 1.0]`, multiplied by percentage basis)
+    Percent(f32)
+    /// Fast-path linear expression: `pct * basis + px`
+    Linear { px: f32, pct: f32 }
+    /// Unitless scalar number (for `*` and `/`)
+    Number(f32)
+    /// `lhs + rhs`
+    Add { lhs: u32, rhs: u32 }
+    /// `lhs - rhs`
+    Sub { lhs: u32, rhs: u32 }
+    /// `lhs * rhs`
+    Mul { lhs: u32, rhs: u32 }
+    /// `lhs / rhs`
+    Div { lhs: u32, rhs: u32 }
+    /// `min(lhs, rhs)`
+    Min { lhs: u32, rhs: u32 }
+    /// `max(lhs, rhs)`
+    Max { lhs: u32, rhs: u32 }
+    /// `clamp(lo, val, hi)` -> `max(lo, min(val, hi))`
+    Clamp { lo: u32, val: u32, hi: u32 }
+    /// Unary negation `-arg`
+    Neg(u32)
+}
+
+/// Arena storing `CalcOp` nodes referenced by `CalcHandle` values.
+@derive(Eq)
+pub struct CalcPool {
+    pub nodes: Vec<CalcOp>
+}
+
+/// Create an empty `CalcPool`.
+pub fn CalcPool.new() -> CalcPool {
+    CalcPool { nodes: [] }
+}
+
+/// Clear all stored calc expressions.
+pub fn CalcPool.clear(mut pool: CalcPool) {
+    pool.nodes.clear()
+}
+
+/// Append a `CalcOp` node and return its 0-based node index.
+pub fn CalcPool.push_op(mut pool: CalcPool, op: CalcOp) -> u32 {
+    let idx = pool.nodes.len().to_u32()
+    pool.nodes.push(op)
+    idx
+}
+
+/// Append a `CalcOp` node and return a `CalcHandle` referring to it.
+pub fn CalcPool.push(mut pool: CalcPool, op: CalcOp) -> CalcHandle {
+    let idx = pool.push_op(op)
+    CalcHandle.from_index(idx)
+}
+
+/// Append a linear `pct * basis + px` calc expression and return its `CalcHandle`.
+pub fn CalcPool.push_linear(mut pool: CalcPool, px: f32, pct: f32) -> CalcHandle {
+    pool.push(CalcOp.Linear { px, pct })
+}
+
+/// Evaluate a node at `index` in `pool` against `basis`.
+pub fn CalcPool.eval_index(pool: CalcPool, index: u32, basis: f32) -> f32 {
+    let idx = index.to_u64()
+    if idx >= pool.nodes.len() { return 0.0 }
+    match pool.nodes[idx] {
+        .Px(v) => v
+        .Percent(p) => p * basis
+        .Linear { px, pct } => pct * basis + px
+        .Number(n) => n
+        .Add { lhs, rhs } => pool.eval_index(lhs, basis) + pool.eval_index(rhs, basis)
+        .Sub { lhs, rhs } => pool.eval_index(lhs, basis) - pool.eval_index(rhs, basis)
+        .Mul { lhs, rhs } => pool.eval_index(lhs, basis) * pool.eval_index(rhs, basis)
+        .Div { lhs, rhs } => {
+            let denom = pool.eval_index(rhs, basis)
+            if denom == 0.0 { 0.0 } else { pool.eval_index(lhs, basis) / denom }
+        }
+        .Min { lhs, rhs } => f32_min(pool.eval_index(lhs, basis), pool.eval_index(rhs, basis))
+        .Max { lhs, rhs } => f32_max(pool.eval_index(lhs, basis), pool.eval_index(rhs, basis))
+        .Clamp { lo, val, hi } => {
+            let lo_v = pool.eval_index(lo, basis)
+            let val_v = pool.eval_index(val, basis)
+            let hi_v = pool.eval_index(hi, basis)
+            f32_max(lo_v, f32_min(val_v, hi_v))
+        }
+        .Neg(arg) => -pool.eval_index(arg, basis)
+    }
+}
+
+/// Evaluate a `CalcHandle` stored in `pool` against `basis`.
+pub fn CalcPool.eval(pool: CalcPool, handle: CalcHandle, basis: f32) -> f32 {
+    if handle.bits == 0 { return 0.0 }
+    pool.eval_index(handle.to_index(), basis)
+}
+
+// ---------------------------------------------------------------------------
+// CompactLength tag layout (exact match to Taffy v0.17.0)
+// ---------------------------------------------------------------------------
+
+/// Low byte tag mask.
+priv const COMPACT_TAG_MASK: u64 = 0xFF
+/// Low 3-bit calc tag mask.
+priv const COMPACT_CALC_TAG_MASK: u64 = 0b111
+/// Inverse of `COMPACT_CALC_TAG_MASK`.
+priv const COMPACT_CALC_HANDLE_MASK: u64 = 0xFFFF_FFFF_FFFF_FFF8
+
+/// Bit set for all non-pointer (non-`calc()`) tags.
+pub const COMPACT_NON_POINTER_BIT: u64 = 0b0001
+/// Bit set for all tags that are not a plain length, percentage, or `calc()` value.
+pub const COMPACT_KEYWORD_BIT: u64 = 0b0010
+/// Bit set for all tags whose value depends on a percentage basis (including `calc()`).
+pub const COMPACT_PERCENTAGE_BIT: u64 = 0b0100
+/// Bit set (in addition to `COMPACT_KEYWORD_BIT`) for all CSS sizing keyword tags.
+pub const COMPACT_SIZING_KEYWORD_BIT: u64 = 0b1000
+
+/// Tag indicating a plain `calc()` value.
+pub const COMPACT_CALC_TAG: u64 = 0b0000_0100
+/// Tag indicating a `fit-content(calc())` value.
+pub const COMPACT_FIT_CONTENT_CALC_TAG: u64 = 0b0000_0110
+/// Tag indicating a length value.
+pub const COMPACT_LENGTH_TAG: u64 = 0b0000_0001
+/// Tag indicating a percentage value.
+pub const COMPACT_PERCENT_TAG: u64 = 0b0000_0101
+/// Tag indicating an `auto` value.
+pub const COMPACT_AUTO_TAG: u64 = 0b0000_0011
+/// Tag indicating an `fr` value.
+pub const COMPACT_FR_TAG: u64 = 0b0001_0011
+/// Tag indicating a `content` keyword value.
+pub const COMPACT_CONTENT_TAG: u64 = 0b0010_0011
+/// Tag indicating a `min-content` value.
+pub const COMPACT_MIN_CONTENT_TAG: u64 = 0b0000_1011
+/// Tag indicating a `max-content` value.
+pub const COMPACT_MAX_CONTENT_TAG: u64 = 0b0001_1011
+/// Tag indicating a `fit-content(<px>)` value.
+pub const COMPACT_FIT_CONTENT_PX_TAG: u64 = 0b0010_1011
+/// Tag indicating a plain `fit-content` keyword value (no limit).
+pub const COMPACT_FIT_CONTENT_KEYWORD_TAG: u64 = 0b0011_1011
+/// Tag indicating a `stretch` keyword value.
+pub const COMPACT_STRETCH_TAG: u64 = 0b0100_1011
+/// Tag indicating a `fit-content(<percent>)` value.
+pub const COMPACT_FIT_CONTENT_PERCENT_TAG: u64 = 0b0000_1111
+
+/// A compact 64-bit tagged representation of a CSS length, percentage, keyword, fr, or calc().
+@derive(Copy, Eq)
+pub struct CompactLength {
+    priv raw: u64
+}
+
+pub const COMPACT_ZERO: CompactLength = CompactLength { raw: COMPACT_LENGTH_TAG }
+pub const COMPACT_AUTO: CompactLength = CompactLength { raw: COMPACT_AUTO_TAG }
+pub const COMPACT_MIN_CONTENT: CompactLength = CompactLength { raw: COMPACT_MIN_CONTENT_TAG }
+pub const COMPACT_MAX_CONTENT: CompactLength = CompactLength { raw: COMPACT_MAX_CONTENT_TAG }
+pub const COMPACT_FIT_CONTENT_KEYWORD: CompactLength = CompactLength { raw: COMPACT_FIT_CONTENT_KEYWORD_TAG }
+pub const COMPACT_STRETCH: CompactLength = CompactLength { raw: COMPACT_STRETCH_TAG }
+pub const COMPACT_CONTENT: CompactLength = CompactLength { raw: COMPACT_CONTENT_TAG }
+
+/// Construct a `CompactLength` from an `f32` value and an 8-bit tag.
+priv fn compact_from_val(val: f32, tag: u64) -> CompactLength {
+    CompactLength { raw: (val.to_bits().to_u64() << 32) | tag }
+}
+
+/// Construct a `CompactLength` from only an 8-bit tag.
+pub fn CompactLength.from_raw_tag(tag: u64) -> CompactLength {
+    CompactLength { raw: tag }
+}
+
+/// Construct a `CompactLength` from serialized `u64` bits (`rotate_left(32)` encoding from Taffy serde).
+pub fn CompactLength.from_serialized(value: u64) -> CompactLength {
+    CompactLength { raw: value.rotate_right(32) }
+}
+
+/// Get the serialized `u64` bits matching Taffy's serde format.
+pub fn CompactLength.serialized(c: CompactLength) -> u64 {
+    c.raw.rotate_left(32)
+}
+
+/// Zero pixel length.
+pub fn CompactLength.zero() -> CompactLength {
+    COMPACT_ZERO
+}
+
+/// An absolute length in pixels.
+pub fn CompactLength.length(val: f32) -> CompactLength {
+    compact_from_val(val, COMPACT_LENGTH_TAG)
+}
+
+/// A percentage length in `[0.0, 1.0]`.
+pub fn CompactLength.percent(val: f32) -> CompactLength {
+    compact_from_val(val, COMPACT_PERCENT_TAG)
+}
+
+/// A `calc()` value. `handle.bits` must be non-zero with low 3 bits clear.
+pub fn CompactLength.calc(handle: CalcHandle) -> CompactLength {
+    assert handle.bits != 0
+    assert (handle.bits & COMPACT_CALC_TAG_MASK) == 0
+    CompactLength { raw: handle.bits | COMPACT_CALC_TAG }
+}
+
+/// A `fit-content(calc())` value. `handle.bits` must be non-zero with low 3 bits clear.
+pub fn CompactLength.fit_content_calc(handle: CalcHandle) -> CompactLength {
+    assert handle.bits != 0
+    assert (handle.bits & COMPACT_CALC_TAG_MASK) == 0
+    CompactLength { raw: handle.bits | COMPACT_FIT_CONTENT_CALC_TAG }
+}
+
+/// `auto` keyword.
+pub fn CompactLength.auto() -> CompactLength {
+    COMPACT_AUTO
+}
+
+/// Flexible track fraction (`fr`).
+pub fn CompactLength.fr(val: f32) -> CompactLength {
+    compact_from_val(val, COMPACT_FR_TAG)
+}
+
+/// `min-content` keyword.
+pub fn CompactLength.min_content() -> CompactLength {
+    COMPACT_MIN_CONTENT
+}
+
+/// `max-content` keyword.
+pub fn CompactLength.max_content() -> CompactLength {
+    COMPACT_MAX_CONTENT
+}
+
+/// `fit-content(<px>)`.
+pub fn CompactLength.fit_content_px(limit: f32) -> CompactLength {
+    compact_from_val(limit, COMPACT_FIT_CONTENT_PX_TAG)
+}
+
+/// `fit-content(<percent>)` where `limit` is in `[0.0, 1.0]`.
+pub fn CompactLength.fit_content_percent(limit: f32) -> CompactLength {
+    compact_from_val(limit, COMPACT_FIT_CONTENT_PERCENT_TAG)
+}
+
+/// Plain `fit-content` keyword (no limit).
+pub fn CompactLength.fit_content_keyword() -> CompactLength {
+    COMPACT_FIT_CONTENT_KEYWORD
+}
+
+/// `stretch` keyword.
+pub fn CompactLength.stretch() -> CompactLength {
+    COMPACT_STRETCH
+}
+
+/// `content` keyword (valid for `flex-basis`).
+pub fn CompactLength.content() -> CompactLength {
+    COMPACT_CONTENT
+}
+
+/// Build a `fit-content(...)` `CompactLength` from a `LengthPercentage`.
+pub fn CompactLength.fit_content(lp: LengthPercentage) -> CompactLength {
+    let t = lp.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        CompactLength.fit_content_px(lp.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        CompactLength.fit_content_percent(lp.raw.value())
+    } else {
+        assert lp.raw.is_plain_calc()
+        CompactLength.fit_content_calc(lp.raw.calc_value())
+    }
+}
+
+/// Get the primary 8-bit tag.
+pub fn CompactLength.tag(c: CompactLength) -> u64 {
+    c.raw & COMPACT_TAG_MASK
+}
+
+/// Get the low 3-bit calc tag.
+pub fn CompactLength.calc_tag(c: CompactLength) -> u64 {
+    c.raw & COMPACT_CALC_TAG_MASK
+}
+
+/// Get the numeric `f32` payload.
+pub fn CompactLength.value(c: CompactLength) -> f32 {
+    std.f32.from_bits((c.raw >> 32).to_u32())
+}
+
+/// Get the `CalcHandle` (valid when `has_calc()` is true).
+pub fn CompactLength.calc_value(c: CompactLength) -> CalcHandle {
+    CalcHandle { bits: c.raw & COMPACT_CALC_HANDLE_MASK }
+}
+
+/// Returns true if the value is a plain `calc()` value (not `fit-content(calc())`).
+pub fn CompactLength.is_plain_calc(c: CompactLength) -> bool {
+    (c.calc_tag() & (COMPACT_NON_POINTER_BIT | COMPACT_KEYWORD_BIT)) == 0
+}
+
+/// Returns true if the value is a `fit-content(calc())` value.
+pub fn CompactLength.is_fit_content_calc(c: CompactLength) -> bool {
+    (c.tag() & (COMPACT_NON_POINTER_BIT | COMPACT_KEYWORD_BIT)) == COMPACT_KEYWORD_BIT
+}
+
+/// Returns true if the value holds a `calc()` handle (plain `calc()` or `fit-content(calc())`).
+pub fn CompactLength.has_calc(c: CompactLength) -> bool {
+    (c.tag() & COMPACT_NON_POINTER_BIT) == 0
+}
+
+/// Returns true if the value is `0.0px`.
+pub fn CompactLength.is_zero(c: CompactLength) -> bool {
+    c.raw == COMPACT_ZERO.raw
+}
+
+/// Returns true if the value is a plain length or percentage.
+pub fn CompactLength.is_length_or_percentage(c: CompactLength) -> bool {
+    (c.tag() & (COMPACT_NON_POINTER_BIT | COMPACT_KEYWORD_BIT)) == COMPACT_NON_POINTER_BIT
+}
+
+/// Returns true if the value is a length, percentage, or plain `calc()`.
+pub fn CompactLength.is_length_percentage_or_calc(c: CompactLength) -> bool {
+    (c.tag() & COMPACT_KEYWORD_BIT) == 0
+}
+
+/// Returns true if the value is `auto`.
+pub fn CompactLength.is_auto(c: CompactLength) -> bool {
+    c.tag() == COMPACT_AUTO_TAG
+}
+
+/// Returns true if the value is `content`.
+pub fn CompactLength.is_content(c: CompactLength) -> bool {
+    c.tag() == COMPACT_CONTENT_TAG
+}
+
+/// Returns true if the value is `min-content`.
+pub fn CompactLength.is_min_content(c: CompactLength) -> bool {
+    c.tag() == COMPACT_MIN_CONTENT_TAG
+}
+
+/// Returns true if the value is `max-content`.
+pub fn CompactLength.is_max_content(c: CompactLength) -> bool {
+    c.tag() == COMPACT_MAX_CONTENT_TAG
+}
+
+/// Returns true if the value is `fit-content(<px|%|calc>)`.
+pub fn CompactLength.is_fit_content(c: CompactLength) -> bool {
+    let t = c.tag()
+    t == COMPACT_FIT_CONTENT_PX_TAG || t == COMPACT_FIT_CONTENT_PERCENT_TAG || c.is_fit_content_calc()
+}
+
+/// Returns true if the value is `min-content`, `max-content`, `fit-content`, `fit-content(...)`, or `stretch`.
+pub fn CompactLength.is_sizing_keyword(c: CompactLength) -> bool {
+    let mask: u64 = COMPACT_NON_POINTER_BIT | COMPACT_KEYWORD_BIT | COMPACT_SIZING_KEYWORD_BIT
+    (c.tag() & mask) == mask || c.is_fit_content_calc()
+}
+
+/// Returns true if the value is `max-content` or `fit-content(...)`.
+pub fn CompactLength.is_max_or_fit_content(c: CompactLength) -> bool {
+    let t = c.tag()
+    t == COMPACT_MAX_CONTENT_TAG || t == COMPACT_FIT_CONTENT_PX_TAG || t == COMPACT_FIT_CONTENT_PERCENT_TAG || c.is_fit_content_calc()
+}
+
+/// Returns true if the value is `auto`, `max-content`, or `fit-content(...)`.
+pub fn CompactLength.is_max_content_alike(c: CompactLength) -> bool {
+    let t = c.tag()
+    t == COMPACT_AUTO_TAG || t == COMPACT_MAX_CONTENT_TAG || t == COMPACT_FIT_CONTENT_PX_TAG || t == COMPACT_FIT_CONTENT_PERCENT_TAG || c.is_fit_content_calc()
+}
+
+/// Returns true if the value is `min-content` or `max-content`.
+pub fn CompactLength.is_min_or_max_content(c: CompactLength) -> bool {
+    let t = c.tag()
+    t == COMPACT_MIN_CONTENT_TAG || t == COMPACT_MAX_CONTENT_TAG
+}
+
+/// Returns true if the value is `auto`, `min-content`, `max-content`, or `fit-content(...)`.
+pub fn CompactLength.is_intrinsic(c: CompactLength) -> bool {
+    let t = c.tag()
+    t == COMPACT_AUTO_TAG || t == COMPACT_MIN_CONTENT_TAG || t == COMPACT_MAX_CONTENT_TAG || t == COMPACT_FIT_CONTENT_PX_TAG || t == COMPACT_FIT_CONTENT_PERCENT_TAG || c.is_fit_content_calc()
+}
+
+/// Returns true if the value is an `fr` value.
+pub fn CompactLength.is_fr(c: CompactLength) -> bool {
+    c.tag() == COMPACT_FR_TAG
+}
+
+/// Whether the value depends on a percentage basis (including `calc()`).
+pub fn CompactLength.uses_percentage(c: CompactLength) -> bool {
+    (c.tag() & COMPACT_PERCENTAGE_BIT) != 0
+}
+
+/// Resolve percentage or plain `calc()` values against `parent_size`.
+pub fn CompactLength.resolved_percentage_size(c: CompactLength, parent_size: f32, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    if c.tag() == COMPACT_PERCENT_TAG {
+        .Some(c.value() * parent_size)
+    } else if c.is_plain_calc() {
+        .Some(calc(c.calc_value(), parent_size))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LengthPercentage
+// ---------------------------------------------------------------------------
+
+/// A unit of linear measurement: length, percentage, or `calc()`.
+@derive(Copy, Eq)
+pub struct LengthPercentage {
+    pub raw: CompactLength
+}
+
+pub const LP_ZERO: LengthPercentage = LengthPercentage { raw: COMPACT_ZERO }
+
+/// Expanded representation of `LengthPercentage`.
+@derive(Copy, Eq)
+pub enum ExpandedLengthPercentage {
+    Length(f32)
+    Percent(f32)
+    Calc(CalcHandle)
+}
+
+pub fn LengthPercentage.zero() -> LengthPercentage { LP_ZERO }
+pub fn LengthPercentage.length(val: f32) -> LengthPercentage { LengthPercentage { raw: CompactLength.length(val) } }
+pub fn LengthPercentage.percent(val: f32) -> LengthPercentage { LengthPercentage { raw: CompactLength.percent(val) } }
+pub fn LengthPercentage.calc(handle: CalcHandle) -> LengthPercentage { LengthPercentage { raw: CompactLength.calc(handle) } }
+pub fn LengthPercentage.from_raw(val: CompactLength) -> LengthPercentage { LengthPercentage { raw: val } }
+pub fn LengthPercentage.into_raw(lp: LengthPercentage) -> CompactLength { lp.raw }
+
+pub fn LengthPercentage.expand(lp: LengthPercentage) -> ExpandedLengthPercentage {
+    let t = lp.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        .Length(lp.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        .Percent(lp.raw.value())
+    } else {
+        assert lp.raw.is_plain_calc()
+        .Calc(lp.raw.calc_value())
+    }
+}
+
+pub fn LengthPercentage.from_expanded(e: ExpandedLengthPercentage) -> LengthPercentage {
+    match e {
+        .Length(v) => LengthPercentage.length(v)
+        .Percent(v) => LengthPercentage.percent(v)
+        .Calc(h) => LengthPercentage.calc(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LengthPercentageAuto
+// ---------------------------------------------------------------------------
+
+/// A unit of linear measurement: length, percentage, `auto`, or `calc()`.
+@derive(Copy, Eq)
+pub struct LengthPercentageAuto {
+    pub raw: CompactLength
+}
+
+pub const LPA_ZERO: LengthPercentageAuto = LengthPercentageAuto { raw: COMPACT_ZERO }
+pub const LPA_AUTO: LengthPercentageAuto = LengthPercentageAuto { raw: COMPACT_AUTO }
+
+/// Expanded representation of `LengthPercentageAuto`.
+@derive(Copy, Eq)
+pub enum ExpandedLengthPercentageAuto {
+    Length(f32)
+    Percent(f32)
+    Auto
+    Calc(CalcHandle)
+}
+
+pub fn LengthPercentageAuto.zero() -> LengthPercentageAuto { LPA_ZERO }
+pub fn LengthPercentageAuto.auto() -> LengthPercentageAuto { LPA_AUTO }
+pub fn LengthPercentageAuto.length(val: f32) -> LengthPercentageAuto { LengthPercentageAuto { raw: CompactLength.length(val) } }
+pub fn LengthPercentageAuto.percent(val: f32) -> LengthPercentageAuto { LengthPercentageAuto { raw: CompactLength.percent(val) } }
+pub fn LengthPercentageAuto.calc(handle: CalcHandle) -> LengthPercentageAuto { LengthPercentageAuto { raw: CompactLength.calc(handle) } }
+pub fn LengthPercentageAuto.from_lp(lp: LengthPercentage) -> LengthPercentageAuto { LengthPercentageAuto { raw: lp.raw } }
+pub fn LengthPercentageAuto.from_raw(val: CompactLength) -> LengthPercentageAuto { LengthPercentageAuto { raw: val } }
+pub fn LengthPercentageAuto.into_raw(lpa: LengthPercentageAuto) -> CompactLength { lpa.raw }
+pub fn LengthPercentageAuto.is_auto(lpa: LengthPercentageAuto) -> bool { lpa.raw.is_auto() }
+
+/// Resolve to `Option<f32>` against a definite `context`.
+pub fn LengthPercentageAuto.resolve_to_option(lpa: LengthPercentageAuto, context: f32, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    let t = lpa.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        .Some(lpa.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        .Some(context * lpa.raw.value())
+    } else if t == COMPACT_AUTO_TAG {
+        .None
+    } else {
+        assert lpa.raw.is_plain_calc()
+        .Some(calc(lpa.raw.calc_value(), context))
+    }
+}
+
+pub fn LengthPercentageAuto.expand(lpa: LengthPercentageAuto) -> ExpandedLengthPercentageAuto {
+    let t = lpa.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        .Length(lpa.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        .Percent(lpa.raw.value())
+    } else if t == COMPACT_AUTO_TAG {
+        .Auto
+    } else {
+        assert lpa.raw.is_plain_calc()
+        .Calc(lpa.raw.calc_value())
+    }
+}
+
+pub fn LengthPercentageAuto.from_expanded(e: ExpandedLengthPercentageAuto) -> LengthPercentageAuto {
+    match e {
+        .Length(v) => LengthPercentageAuto.length(v)
+        .Percent(v) => LengthPercentageAuto.percent(v)
+        .Auto => LengthPercentageAuto.auto()
+        .Calc(h) => LengthPercentageAuto.calc(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dimension
+// ---------------------------------------------------------------------------
+
+/// A CSS dimension (length, percentage, auto, sizing keywords, content, calc).
+@derive(Copy, Eq)
+pub struct Dimension {
+    pub raw: CompactLength
+}
+
+pub const DIM_ZERO: Dimension = Dimension { raw: COMPACT_ZERO }
+pub const DIM_AUTO: Dimension = Dimension { raw: COMPACT_AUTO }
+pub const DIM_MIN_CONTENT: Dimension = Dimension { raw: COMPACT_MIN_CONTENT }
+pub const DIM_MAX_CONTENT: Dimension = Dimension { raw: COMPACT_MAX_CONTENT }
+pub const DIM_FIT_CONTENT: Dimension = Dimension { raw: COMPACT_FIT_CONTENT_KEYWORD }
+pub const DIM_STRETCH: Dimension = Dimension { raw: COMPACT_STRETCH }
+pub const DIM_CONTENT: Dimension = Dimension { raw: COMPACT_CONTENT }
+
+/// Expanded representation of `Dimension`.
+@derive(Copy, Eq)
+pub enum ExpandedDimension {
+    Length(f32)
+    Percent(f32)
+    Auto
+    MinContent
+    MaxContent
+    FitContentPx(f32)
+    FitContentPercent(f32)
+    FitContentCalc(CalcHandle)
+    FitContent
+    Stretch
+    Content
+    Calc(CalcHandle)
+}
+
+pub fn Dimension.zero() -> Dimension { DIM_ZERO }
+pub fn Dimension.auto() -> Dimension { DIM_AUTO }
+pub fn Dimension.length(val: f32) -> Dimension { Dimension { raw: CompactLength.length(val) } }
+pub fn Dimension.percent(val: f32) -> Dimension { Dimension { raw: CompactLength.percent(val) } }
+pub fn Dimension.min_content() -> Dimension { DIM_MIN_CONTENT }
+pub fn Dimension.max_content() -> Dimension { DIM_MAX_CONTENT }
+pub fn Dimension.fit_content() -> Dimension { DIM_FIT_CONTENT }
+pub fn Dimension.fit_content_px(limit: f32) -> Dimension { Dimension { raw: CompactLength.fit_content_px(limit) } }
+pub fn Dimension.fit_content_percent(limit: f32) -> Dimension { Dimension { raw: CompactLength.fit_content_percent(limit) } }
+pub fn Dimension.fit_content_calc(handle: CalcHandle) -> Dimension { Dimension { raw: CompactLength.fit_content_calc(handle) } }
+pub fn Dimension.stretch() -> Dimension { DIM_STRETCH }
+pub fn Dimension.content() -> Dimension { DIM_CONTENT }
+pub fn Dimension.calc(handle: CalcHandle) -> Dimension { Dimension { raw: CompactLength.calc(handle) } }
+pub fn Dimension.from_lp(lp: LengthPercentage) -> Dimension { Dimension { raw: lp.raw } }
+pub fn Dimension.from_lpa(lpa: LengthPercentageAuto) -> Dimension { Dimension { raw: lpa.raw } }
+pub fn Dimension.from_raw(val: CompactLength) -> Dimension { Dimension { raw: val } }
+pub fn Dimension.into_raw(d: Dimension) -> CompactLength { d.raw }
+
+pub fn Dimension.is_fit_content_calc(d: Dimension) -> bool { d.raw.is_fit_content_calc() }
+pub fn Dimension.calc_value(d: Dimension) -> CalcHandle { d.raw.calc_value() }
+pub fn Dimension.is_auto(d: Dimension) -> bool { d.raw.is_auto() }
+pub fn Dimension.is_sizing_keyword(d: Dimension) -> bool { d.raw.is_sizing_keyword() }
+pub fn Dimension.is_stretch(d: Dimension) -> bool { d.raw.tag() == COMPACT_STRETCH_TAG }
+pub fn Dimension.is_content(d: Dimension) -> bool { d.raw.is_content() }
+pub fn Dimension.tag(d: Dimension) -> u64 { d.raw.tag() }
+pub fn Dimension.value(d: Dimension) -> f32 { d.raw.value() }
+
+pub fn Dimension.into_option(d: Dimension) -> Option<f32> {
+    if d.raw.tag() == COMPACT_LENGTH_TAG { .Some(d.raw.value()) } else { .None }
+}
+
+pub fn Dimension.expand(d: Dimension) -> ExpandedDimension {
+    let t = d.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        .Length(d.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        .Percent(d.raw.value())
+    } else if t == COMPACT_AUTO_TAG {
+        .Auto
+    } else if t == COMPACT_MIN_CONTENT_TAG {
+        .MinContent
+    } else if t == COMPACT_MAX_CONTENT_TAG {
+        .MaxContent
+    } else if t == COMPACT_FIT_CONTENT_PX_TAG {
+        .FitContentPx(d.raw.value())
+    } else if t == COMPACT_FIT_CONTENT_PERCENT_TAG {
+        .FitContentPercent(d.raw.value())
+    } else if t == COMPACT_FIT_CONTENT_KEYWORD_TAG {
+        .FitContent
+    } else if t == COMPACT_STRETCH_TAG {
+        .Stretch
+    } else if t == COMPACT_CONTENT_TAG {
+        .Content
+    } else if d.raw.is_fit_content_calc() {
+        .FitContentCalc(d.raw.calc_value())
+    } else {
+        assert d.raw.is_plain_calc()
+        .Calc(d.raw.calc_value())
+    }
+}
+
+pub fn Dimension.from_expanded(e: ExpandedDimension) -> Dimension {
+    match e {
+        .Length(v) => Dimension.length(v)
+        .Percent(v) => Dimension.percent(v)
+        .Auto => Dimension.auto()
+        .MinContent => Dimension.min_content()
+        .MaxContent => Dimension.max_content()
+        .FitContentPx(v) => Dimension.fit_content_px(v)
+        .FitContentPercent(v) => Dimension.fit_content_percent(v)
+        .FitContentCalc(h) => Dimension.fit_content_calc(h)
+        .FitContent => Dimension.fit_content()
+        .Stretch => Dimension.stretch()
+        .Content => Dimension.content()
+        .Calc(h) => Dimension.calc(h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AvailableSpace
+// ---------------------------------------------------------------------------
+
+/// The amount of space available to a node in a given axis.
+@derive(Copy, Eq)
+pub enum AvailableSpace {
+    /// The amount of space available is the specified number of pixels.
+    Definite(f32)
+    /// Indefinite; lay out under a min-content constraint.
+    MinContent
+    /// Indefinite; lay out under a max-content constraint.
+    MaxContent
+}
+
+pub const AVAIL_ZERO: AvailableSpace = AvailableSpace.Definite(0.0)
+
+pub fn AvailableSpace.zero() -> AvailableSpace { AVAIL_ZERO }
+pub fn AvailableSpace.from_f32(v: f32) -> AvailableSpace { .Definite(v) }
+pub fn AvailableSpace.from_option(o: Option<f32>) -> AvailableSpace {
+    match o {
+        .Some(v) => .Definite(v)
+        .None => .MaxContent
+    }
+}
+
+/// Returns true for definite values, else false.
+pub fn AvailableSpace.is_definite(a: AvailableSpace) -> bool {
+    a is .Definite(_)
+}
+
+/// Convert to `Option<f32>`: definite becomes `.Some(v)`, constraints become `.None`.
+pub fn AvailableSpace.into_option(a: AvailableSpace) -> Option<f32> {
+    match a {
+        .Definite(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// Return the definite value or `default`.
+pub fn AvailableSpace.unwrap_or(a: AvailableSpace, default: f32) -> f32 {
+    match a {
+        .Definite(v) => v
+        _ => default
+    }
+}
+
+/// Return the definite value; traps if not definite.
+pub fn AvailableSpace.unwrap(a: AvailableSpace) -> f32 {
+    match a {
+        .Definite(v) => v
+        _ => {
+            assert false
+            0.0
+        }
+    }
+}
+
+/// Return `a` if definite, else `default`.
+pub fn AvailableSpace.or(a: AvailableSpace, default: AvailableSpace) -> AvailableSpace {
+    if a is .Definite(_) { a } else { default }
+}
+
+/// Return `a` if definite, else `default_cb()`.
+pub fn AvailableSpace.or_else(a: AvailableSpace, default_cb: () -> AvailableSpace) -> AvailableSpace {
+    if a is .Definite(_) { a } else { default_cb() }
+}
+
+/// Return the definite value or `default_cb()`.
+pub fn AvailableSpace.unwrap_or_else(a: AvailableSpace, default_cb: () -> f32) -> f32 {
+    match a {
+        .Definite(v) => v
+        _ => default_cb()
+    }
+}
+
+/// If `value` is `.Some(v)`, return `AvailableSpace.Definite(v)`, else return `a`.
+pub fn AvailableSpace.maybe_set(a: AvailableSpace, value: Option<f32>) -> AvailableSpace {
+    match value {
+        .Some(v) => .Definite(v)
+        .None => a
+    }
+}
+
+/// Apply `f` if `a` is `Definite`.
+pub fn AvailableSpace.map_definite_value(a: AvailableSpace, f: f32 -> f32) -> AvailableSpace {
+    match a {
+        .Definite(v) => .Definite(f(v))
+        _ => a
+    }
+}
+
+/// Compute free space given `used_space`.
+pub fn AvailableSpace.compute_free_space(a: AvailableSpace, used_space: f32) -> f32 {
+    match a {
+        .MaxContent => std.f32.INFINITY
+        .MinContent => 0.0
+        .Definite(space) => space - used_space
+    }
+}
+
+/// Compare equality with another `AvailableSpace`, treating definite values within `std.f32.EPSILON` as equal.
+pub fn AvailableSpace.is_roughly_equal(a: AvailableSpace, b: AvailableSpace) -> bool {
+    match (a, b) {
+        (.Definite(x), .Definite(y)) => f32_abs(x - y) < std.f32.EPSILON
+        (.MinContent, .MinContent) => true
+        (.MaxContent, .MaxContent) => true
+        _ => false
+    }
+}

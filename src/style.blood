@@ -1,0 +1,236 @@
+namespace taffy
+
+/// A typed representation of the CSS style information for a single layout node (Taffy v0.17.0).
+@derive(Eq)
+pub struct Style {
+    /// What layout strategy should be used?
+    pub display: Display = Display.Flex
+    /// Whether a child is `display: table` (affects block and OOF layout).
+    pub item_is_table: bool = false
+    /// Whether the node is a replaced element (image, video, canvas, etc.).
+    pub item_is_replaced: bool = false
+    /// Whether the node is a compressible replaced element (e.g. form control).
+    pub item_is_compressible_replaced: bool = false
+    /// Should size styles apply to the content box or border box?
+    pub box_sizing: BoxSizing = BoxSizing.BorderBox
+    /// Direction of text, grid columns, and horizontal overflow.
+    pub direction: Direction = Direction.Ltr
+
+    // Overflow & Containment
+    /// How children overflowing their container affect layout.
+    pub overflow: Point<Overflow> = Point { x: Overflow.Visible, y: Overflow.Visible }
+    /// Space reserved for scrollbars of `Overflow.Scroll` nodes.
+    pub scrollbar_width: f32 = 0.0
+    /// Layout-affecting parts of CSS `contain`.
+    pub contain: Contain = CONTAIN_NONE
+
+    // Float
+    /// Float side for children of a block container.
+    pub float: Float = Float.None
+    /// Clearance below preceding floats.
+    pub clear: Clear = Clear.None
+
+    // Position
+    /// Positioning strategy (`Static`, `Relative`, `Absolute`, `Fixed`, `Sticky`).
+    pub position: Position = Position.Static
+    /// Insets (`left`, `right`, `top`, `bottom`).
+    pub inset: Rect<LengthPercentageAuto> = Rect { left: LPA_AUTO, right: LPA_AUTO, top: LPA_AUTO, bottom: LPA_AUTO }
+
+    // Size
+    /// Preferred width and height.
+    pub size: Size<Dimension> = Size { width: DIM_AUTO, height: DIM_AUTO }
+    /// Minimum width and height.
+    pub min_size: Size<LengthPercentageAuto> = Size { width: LPA_AUTO, height: LPA_AUTO }
+    /// Maximum width and height.
+    pub max_size: Size<LengthPercentageAuto> = Size { width: LPA_AUTO, height: LPA_AUTO }
+    /// Preferred aspect ratio (`width / height`).
+    pub aspect_ratio: Option<f32> = .None
+
+    // Spacing
+    /// Outer margin on each side.
+    pub margin: Rect<LengthPercentageAuto> = Rect { left: LPA_ZERO, right: LPA_ZERO, top: LPA_ZERO, bottom: LPA_ZERO }
+    /// Inner padding on each side.
+    pub padding: Rect<LengthPercentage> = Rect { left: LP_ZERO, right: LP_ZERO, top: LP_ZERO, bottom: LP_ZERO }
+    /// Border width on each side.
+    pub border: Rect<LengthPercentage> = Rect { left: LP_ZERO, right: LP_ZERO, top: LP_ZERO, bottom: LP_ZERO }
+
+    // Alignment & Gap
+    /// Default cross/block-axis alignment for children.
+    pub align_items: AlignItems = ALIGN_ITEMS_NORMAL
+    /// Self cross/block-axis alignment override (`None` = `auto`).
+    pub align_self: Option<AlignItems> = .None
+    /// Default inline-axis alignment for children.
+    pub justify_items: AlignItems = ALIGN_ITEMS_NORMAL
+    /// Self inline-axis alignment override (`None` = `auto`).
+    pub justify_self: Option<AlignItems> = .None
+    /// Cross/block-axis content distribution.
+    pub align_content: AlignContent = ALIGN_CONTENT_NORMAL
+    /// Main/inline-axis content distribution.
+    pub justify_content: AlignContent = ALIGN_CONTENT_NORMAL
+    /// Gaps between items (`width` = column-gap, `height` = row-gap).
+    pub gap: Size<LengthPercentage> = Size { width: LP_ZERO, height: LP_ZERO }
+
+    // Block container
+    /// Legacy block text-align (`-webkit-left`, `-webkit-right`, `-webkit-center`).
+    pub text_align: TextAlign = TextAlign.Auto
+
+    // Flexbox container & item
+    /// Main axis direction.
+    pub flex_direction: FlexDirection = FlexDirection.Row
+    /// Line wrapping & balancing mode.
+    pub flex_wrap: FlexWrap = FlexWrap.NoWrap
+    /// Minimum number of flex lines for multi-line / balanced containers (at least 1).
+    pub flex_line_count: u16 = 1
+    /// Initial main-axis size of a flex item.
+    pub flex_basis: Dimension = DIM_AUTO
+    /// Flex grow factor.
+    pub flex_grow: f32 = 0.0
+    /// Flex shrink factor.
+    pub flex_shrink: f32 = 1.0
+
+    // Grid & Grid Lanes container
+    /// Explicit row track definitions.
+    pub grid_template_rows: Vec<GridTemplateComponent> = []
+    /// Explicit column track definitions.
+    pub grid_template_columns: Vec<GridTemplateComponent> = []
+    /// Implicit row track definitions.
+    pub grid_auto_rows: Vec<TrackSizingFunction> = []
+    /// Implicit column track definitions.
+    pub grid_auto_columns: Vec<TrackSizingFunction> = []
+    /// Grid auto-placement flow.
+    pub grid_auto_flow: GridAutoFlow = GridAutoFlow.Row
+    /// Grid lanes track axis direction.
+    pub grid_lanes_direction: GridLanesDirection = GridLanesDirection.Normal
+    /// Tie threshold for grid lanes auto-placement (`fit-tolerance`).
+    pub fit_tolerance: FitTolerance = FIT_TOLERANCE_ZERO
+
+    // Grid container named properties
+    /// Named grid template areas.
+    pub grid_template_areas: Option<GridTemplateAreas> = .None
+    /// Positional named lines between columns.
+    pub grid_template_column_names: Vec<Vec<str>> = []
+    /// Positional named lines between rows.
+    pub grid_template_row_names: Vec<Vec<str>> = []
+
+    // Grid child placement
+    /// Row start/end placement.
+    pub grid_row: Line<GridPlacement> = Line { start: GridPlacement.Auto, end: GridPlacement.Auto }
+    /// Column start/end placement.
+    pub grid_column: Line<GridPlacement> = Line { start: GridPlacement.Auto, end: GridPlacement.Auto }
+}
+
+/// Construct the default `Style` (matches `Style::DEFAULT` in Taffy v0.17.0).
+pub fn Style.default() -> Style {
+    Style {}
+}
+
+/// Box generation mode (`None` if `display == Display.None`, else `Normal`).
+pub fn Style.box_generation_mode(s: Style) -> BoxGenerationMode {
+    match s.display {
+        .None => .None
+        _ => .Normal
+    }
+}
+
+/// Returns true only for `Display.Block` (not `Display.FlowRoot`).
+pub fn Style.is_block(s: Style) -> bool {
+    s.display is .Block
+}
+
+/// Returns true if the node is a replaced or compressible replaced element.
+pub fn Style.is_compressible_replaced(s: Style) -> bool {
+    s.item_is_replaced || s.item_is_compressible_replaced
+}
+
+/// Returns true if the node is a replaced element.
+pub fn Style.is_replaced(s: Style) -> bool {
+    s.item_is_replaced
+}
+
+/// Which out-of-flow positions this node establishes a containing block for.
+pub fn Style.is_containing_block(s: Style) -> ContainingBlockClaims {
+    ContainingBlockClaims { absolute: s.position.is_positioned(), fixed: false }
+}
+
+/// Get a grid container's `justify-content` (Inline) or `align-content` (Block),
+/// resolving `Normal` to `Stretch`.
+pub fn Style.grid_align_content(s: Style, axis: AbstractAxis) -> AlignContent {
+    let alignment = match axis {
+        .Inline => s.justify_content
+        .Block => s.align_content
+    }
+    if alignment.keyword is .Normal { ALIGN_CONTENT_STRETCH } else { alignment }
+}
+
+/// Number of rows declared by `grid_template_areas` (0 if none).
+pub fn Style.grid_template_area_row_count(s: Style) -> u16 {
+    match s.grid_template_areas {
+        .Some(ref_areas) => ref_areas.row_count
+        .None => 0
+    }
+}
+
+/// Number of columns declared by `grid_template_areas` (0 if none).
+pub fn Style.grid_template_area_column_count(s: Style) -> u16 {
+    match s.grid_template_areas {
+        .Some(ref_areas) => ref_areas.column_count
+        .None => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style helpers (port of src/style_helpers.rs)
+// ---------------------------------------------------------------------------
+
+/// Build a `repeat(count, tracks)` `GridTemplateComponent` with empty line names.
+pub fn repeat_tracks(count: RepetitionCount, move tracks: Vec<TrackSizingFunction>) -> GridTemplateComponent {
+    .Repeat(GridTemplateRepetition {
+        count
+        tracks: move tracks
+        line_names: []
+    })
+}
+
+/// Build a `repeat(n, tracks)` `GridTemplateComponent` with an integer repetition count.
+pub fn repeat_count(count: u16, move tracks: Vec<TrackSizingFunction>) -> GridTemplateComponent {
+    repeat_tracks(.Count(count), move tracks)
+}
+
+/// Build a `repeat(auto-fit, tracks)` `GridTemplateComponent`.
+pub fn repeat_auto_fit(move tracks: Vec<TrackSizingFunction>) -> GridTemplateComponent {
+    repeat_tracks(.AutoFit, move tracks)
+}
+
+/// Build a `repeat(auto-fill, tracks)` `GridTemplateComponent`.
+pub fn repeat_auto_fill(move tracks: Vec<TrackSizingFunction>) -> GridTemplateComponent {
+    repeat_tracks(.AutoFill, move tracks)
+}
+
+/// Returns a grid template containing `count` evenly sized `minmax(0, 1fr)` tracks.
+pub fn evenly_sized_tracks(count: u16) -> Vec<GridTemplateComponent> {
+    let repeated: Vec<TrackSizingFunction> = Vec.with_capacity(1)
+    repeated.push(TrackSizingFunction.flex(1.0))
+    let out: Vec<GridTemplateComponent> = Vec.with_capacity(1)
+    out.push(repeat_count(count, move repeated))
+    out
+}
+
+/// Shorthand for `TrackSizingFunction.minmax(min, max)`.
+pub fn minmax(min: MinTrackSizingFunction, max: MaxTrackSizingFunction) -> TrackSizingFunction {
+    TrackSizingFunction.minmax(min, max)
+}
+
+/// Shorthand for `TrackSizingFunction.flex(flex_fraction)` (`minmax(0, Nfr)`).
+pub fn flex_track(flex_fraction: f32) -> TrackSizingFunction {
+    TrackSizingFunction.flex(flex_fraction)
+}
+
+/// Shorthand for `GridPlacement.from_line_index(index)`.
+pub fn grid_line(index: i16) -> GridPlacement {
+    GridPlacement.from_line_index(index)
+}
+
+/// Shorthand for `GridPlacement.from_span(n)`.
+pub fn grid_span(n: u16) -> GridPlacement {
+    GridPlacement.from_span(n)
+}

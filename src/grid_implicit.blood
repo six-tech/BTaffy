@@ -1,0 +1,108 @@
+namespace taffy
+
+// ---------------------------------------------------------------------------
+// Implicit grid size estimation (port of grid/implicit_grid.rs)
+// ---------------------------------------------------------------------------
+
+/// Estimate the number of rows and columns in the grid to pre-size `CellOccupancyMatrix`.
+pub fn compute_grid_size_estimate(
+    explicit_col_count: u16,
+    explicit_row_count: u16,
+    placements: [InBothAbsAxis<Line<OriginZeroGridPlacement>>],
+) -> (TrackCounts, TrackCounts) {
+    let (col_min, col_max, col_max_span, row_min, row_max, row_max_span) = get_known_child_positions(placements)
+
+    let negative_implicit_inline_tracks = col_min.implied_negative_implicit_tracks()
+    let explicit_inline_tracks = explicit_col_count
+    let positive_implicit_inline_tracks = col_max.implied_positive_implicit_tracks(explicit_col_count)
+
+    let negative_implicit_block_tracks = row_min.implied_negative_implicit_tracks()
+    let explicit_block_tracks = explicit_row_count
+    let positive_implicit_block_tracks = row_max.implied_positive_implicit_tracks(explicit_row_count)
+
+    let tot_inline_tracks = negative_implicit_inline_tracks + explicit_inline_tracks + positive_implicit_inline_tracks
+    if tot_inline_tracks < col_max_span {
+        positive_implicit_inline_tracks = col_max_span - explicit_inline_tracks - negative_implicit_inline_tracks
+    }
+
+    let tot_block_tracks = negative_implicit_block_tracks + explicit_block_tracks + positive_implicit_block_tracks
+    if tot_block_tracks < row_max_span {
+        positive_implicit_block_tracks = row_max_span - explicit_block_tracks - negative_implicit_block_tracks
+    }
+
+    let column_counts = TrackCounts.from_raw(
+        negative_implicit_inline_tracks,
+        explicit_inline_tracks,
+        positive_implicit_inline_tracks,
+    )
+    let row_counts = TrackCounts.from_raw(
+        negative_implicit_block_tracks,
+        explicit_block_tracks,
+        positive_implicit_block_tracks,
+    )
+
+    (column_counts, row_counts)
+}
+
+priv fn get_known_child_positions(
+    placements: [InBothAbsAxis<Line<OriginZeroGridPlacement>>],
+) -> (OriginZeroLine, OriginZeroLine, u16, OriginZeroLine, OriginZeroLine, u16) {
+    let col_min = OriginZeroLine { raw: 0 }
+    let col_max = OriginZeroLine { raw: 0 }
+    let col_max_span: u16 = 0
+    let row_min = OriginZeroLine { raw: 0 }
+    let row_max = OriginZeroLine { raw: 0 }
+    let row_max_span: u16 = 0
+
+    for i in 0..placements.len() {
+        let placement = placements[i]
+        let (child_col_min, child_col_max, child_col_span) = child_min_line_max_line_span(placement.horizontal)
+        let (child_row_min, child_row_max, child_row_span) = child_min_line_max_line_span(placement.vertical)
+
+        if child_col_min.raw < col_min.raw { col_min = child_col_min }
+        if child_col_max.raw > col_max.raw { col_max = child_col_max }
+        if child_col_span > col_max_span { col_max_span = child_col_span }
+        if child_row_min.raw < row_min.raw { row_min = child_row_min }
+        if child_row_max.raw > row_max.raw { row_max = child_row_max }
+        if child_row_span > row_max_span { row_max_span = child_row_span }
+    }
+
+    (col_min, col_max, col_max_span, row_min, row_max, row_max_span)
+}
+
+/// Produce a conservative estimate of the min/max grid lines and span used by a single grid item.
+pub fn child_min_line_max_line_span(
+    oz_line: Line<OriginZeroGridPlacement>,
+) -> (OriginZeroLine, OriginZeroLine, u16) {
+    let min_l: OriginZeroLine = match (oz_line.start, oz_line.end) {
+        (.Line(t1), .Line(t2)) => {
+            if t1 == t2 { t1 } else if t1.raw < t2.raw { t1 } else { t2 }
+        }
+        (.Line(track), .Auto) => track
+        (.Line(track), .Span(_)) => track
+        (.Auto, .Line(track)) => track.sub_u16(1)
+        (.Span(span), .Line(track)) => track.sub_u16(span)
+        _ => OriginZeroLine { raw: 0 }
+    }
+
+    let max_l: OriginZeroLine = match (oz_line.start, oz_line.end) {
+        (.Line(t1), .Line(t2)) => {
+            if t1 == t2 { t1.add_u16(1) } else if t1.raw > t2.raw { t1 } else { t2 }
+        }
+        (.Line(track), .Auto) => track.add_u16(1)
+        (.Line(track), .Span(span)) => track.add_u16(span)
+        (.Auto, .Line(track)) => track
+        (.Span(_), .Line(track)) => track
+        _ => OriginZeroLine { raw: 0 }
+    }
+
+    let span: u16 = match (oz_line.start, oz_line.end) {
+        (.Auto | .Span(_), .Auto | .Span(_)) => oz_placement_indefinite_span(oz_line)
+        _ => 1
+    }
+
+    let clamped_min = OriginZeroLine { raw: if min_l.raw > MIN_OZ_LINE { min_l.raw } else { MIN_OZ_LINE } }
+    let clamped_max = OriginZeroLine { raw: if max_l.raw < MAX_OZ_LINE { max_l.raw } else { MAX_OZ_LINE } }
+
+    (clamped_min, clamped_max, span)
+}

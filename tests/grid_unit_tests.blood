@@ -1,0 +1,1370 @@
+namespace taffy
+
+// ===========================================================================
+// Port of all 56 inline unit tests from Taffy v0.17.0 src/compute/grid/
+// (cell_occupancy: 13, named: 9, explicit_grid: 17, implicit_grid: 4, placement: 13)
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// Test helpers (port of grid/util/test_helpers.rs)
+// ---------------------------------------------------------------------------
+
+priv fn grid_test_interval(start: i16, end: i16, state: CellOccupancyState) -> OccupiedInterval {
+    OccupiedInterval { range: I16Range { start, end }, state }
+}
+
+priv fn grid_test_line_oz(start: i16, end: i16) -> Line<OriginZeroLine> {
+    Line { start: OriginZeroLine { raw: start }, end: OriginZeroLine { raw: end } }
+}
+
+priv fn grid_test_into_grid(w: f32, h: f32, cols: u64, rows: u64) -> Style {
+    let col_tracks: Vec<GridTemplateComponent> = Vec.with_capacity(cols)
+    for _ in 0..cols {
+        col_tracks.push(GridTemplateComponent.fr(1.0))
+    }
+    let row_tracks: Vec<GridTemplateComponent> = Vec.with_capacity(rows)
+    for _ in 0..rows {
+        row_tracks.push(GridTemplateComponent.fr(1.0))
+    }
+    Style {
+        display: .Grid
+        size: Size { width: Dimension.length(w), height: Dimension.length(h) }
+        grid_template_columns: move col_tracks
+        grid_template_rows: move row_tracks
+    }
+}
+
+priv fn grid_test_into_child(
+    move c_start: GridPlacement,
+    move c_end: GridPlacement,
+    move r_start: GridPlacement,
+    move r_end: GridPlacement,
+) -> Style {
+    Style {
+        display: .Grid
+        grid_column: Line { start: move c_start, end: move c_end }
+        grid_row: Line { start: move r_start, end: move r_end }
+    }
+}
+
+priv fn grid_test_items(styles: [Style], ids: [u64]) -> Vec<GridItem> {
+    let out: Vec<GridItem> = Vec.with_capacity(styles.len())
+    for i in 0..styles.len() {
+        out.push(GridItem.new_with_style_and_order(
+            NodeId.from_u64(ids[i]),
+            styles[i],
+            ALIGN_ITEMS_START,
+            ALIGN_ITEMS_START,
+            ids[i].to_u32(),
+        ))
+    }
+    out
+}
+
+priv fn grid_test_resolve_named_lines(
+    styles: [Style],
+    name_resolver: NamedLineResolver,
+    explicit_col_count: u16,
+    explicit_row_count: u16,
+) -> Vec<InBothAbsAxis<Line<OriginZeroGridPlacement>>> {
+    let out: Vec<InBothAbsAxis<Line<OriginZeroGridPlacement>>> = Vec.with_capacity(styles.len())
+    for i in 0..styles.len() {
+        out.push(InBothAbsAxis {
+            horizontal: line_non_named_into_origin_zero(
+                name_resolver.resolve_column_names(styles[i].grid_column),
+                explicit_col_count,
+            )
+            vertical: line_non_named_into_origin_zero(
+                name_resolver.resolve_row_names(styles[i].grid_row),
+                explicit_row_count,
+            )
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. CellOccupancyMatrix & TrackIntervals tests (13 tests)
+// ---------------------------------------------------------------------------
+
+test "grid: track_intervals paint merges touching same state intervals" {
+    let track = TrackIntervals.new()
+    track.paint(I16Range { start: 0, end: 2 }, .AutoPlaced)
+    track.paint(I16Range { start: 4, end: 6 }, .AutoPlaced)
+    track.paint(I16Range { start: 2, end: 4 }, .AutoPlaced)
+    assert track.intervals.len() == 1
+    assert track.intervals[0] == grid_test_interval(0, 6, .AutoPlaced)
+}
+
+test "grid: track_intervals paint does not merge different states" {
+    let track = TrackIntervals.new()
+    track.paint(I16Range { start: 0, end: 2 }, .AutoPlaced)
+    track.paint(I16Range { start: 2, end: 4 }, .DefinitelyPlaced)
+    assert track.intervals.len() == 2
+    assert track.intervals[0] == grid_test_interval(0, 2, .AutoPlaced)
+    assert track.intervals[1] == grid_test_interval(2, 4, .DefinitelyPlaced)
+}
+
+test "grid: track_intervals paint overwrites overlapped cells" {
+    let track = TrackIntervals.new()
+    track.paint(I16Range { start: 0, end: 6 }, .AutoPlaced)
+    track.paint(I16Range { start: 2, end: 4 }, .DefinitelyPlaced)
+    assert track.intervals.len() == 3
+    assert track.intervals[0] == grid_test_interval(0, 2, .AutoPlaced)
+    assert track.intervals[1] == grid_test_interval(2, 4, .DefinitelyPlaced)
+    assert track.intervals[2] == grid_test_interval(4, 6, .AutoPlaced)
+
+    track.paint(I16Range { start: -1, end: 7 }, .AutoPlaced)
+    assert track.intervals.len() == 1
+    assert track.intervals[0] == grid_test_interval(-1, 7, .AutoPlaced)
+}
+
+test "grid: track_intervals paint overwrites multiple intervals" {
+    let track = TrackIntervals.new()
+    track.paint(I16Range { start: 0, end: 2 }, .AutoPlaced)
+    track.paint(I16Range { start: 3, end: 5 }, .DefinitelyPlaced)
+    track.paint(I16Range { start: 6, end: 8 }, .AutoPlaced)
+    track.paint(I16Range { start: 1, end: 7 }, .DefinitelyPlaced)
+    assert track.intervals.len() == 3
+    assert track.intervals[0] == grid_test_interval(0, 1, .AutoPlaced)
+    assert track.intervals[1] == grid_test_interval(1, 7, .DefinitelyPlaced)
+    assert track.intervals[2] == grid_test_interval(7, 8, .AutoPlaced)
+}
+
+test "grid: track_intervals collision_extent finds extremal occupied cell" {
+    let track = TrackIntervals.new()
+    track.paint(I16Range { start: 2, end: 4 }, .AutoPlaced)
+    track.paint(I16Range { start: 6, end: 8 }, .DefinitelyPlaced)
+    assert track.collision_extent(I16Range { start: 0, end: 10 }) == .Some(7)
+    assert track.collision_extent(I16Range { start: 0, end: 7 }) == .Some(7)
+    assert track.collision_extent(I16Range { start: 0, end: 6 }) == .Some(3)
+    assert track.collision_extent(I16Range { start: 4, end: 6 }) == .None
+}
+
+test "grid: track_intervals state_at distinguishes occupied intervals and gaps" {
+    let track = TrackIntervals.new()
+    track.paint(I16Range { start: 0, end: 2 }, .DefinitelyPlaced)
+    track.paint(I16Range { start: 2, end: 4 }, .AutoPlaced)
+    track.paint(I16Range { start: 6, end: 8 }, .AutoPlaced)
+    track.paint(I16Range { start: 8, end: 9 }, .DefinitelyPlaced)
+    assert track.state_at(0) == .DefinitelyPlaced
+    assert track.state_at(3) == .AutoPlaced
+    assert track.state_at(5) == .Unoccupied
+    assert track.state_at(7) == .AutoPlaced
+    assert track.state_at(8) == .DefinitelyPlaced
+}
+
+test "grid: track_intervals definitely_placed overwrite hides auto_placed cells" {
+    let track = TrackIntervals.new()
+    track.paint(I16Range { start: 0, end: 4 }, .AutoPlaced)
+    track.paint(I16Range { start: 2, end: 4 }, .DefinitelyPlaced)
+    assert track.state_at(1) == .AutoPlaced
+    assert track.state_at(2) == .DefinitelyPlaced
+    assert track.state_at(3) == .DefinitelyPlaced
+}
+
+test "grid: cell_occupancy negative_expansion_preserves_occupancy" {
+    let matrix = CellOccupancyMatrix.with_track_counts(
+        TrackCounts.from_raw(0, 2, 0),
+        TrackCounts.from_raw(0, 2, 0),
+    )
+    matrix.mark_area_as(.Horizontal, grid_test_line_oz(0, 1), grid_test_line_oz(0, 1), .AutoPlaced)
+    matrix.mark_area_as(.Horizontal, grid_test_line_oz(-2, -1), grid_test_line_oz(-1, 0), .AutoPlaced)
+
+    assert matrix.track_counts(.Horizontal) == TrackCounts.from_raw(2, 2, 0)
+    assert matrix.track_counts(.Vertical) == TrackCounts.from_raw(1, 2, 0)
+
+    assert !matrix.line_area_is_unoccupied(.Horizontal, grid_test_line_oz(0, 1), grid_test_line_oz(0, 1))
+    assert !matrix.line_area_is_unoccupied(.Horizontal, grid_test_line_oz(-2, -1), grid_test_line_oz(-1, 0))
+    assert matrix.line_area_is_unoccupied(.Horizontal, grid_test_line_oz(-1, 0), grid_test_line_oz(0, 1))
+
+    assert matrix.column_is_occupied(0)
+    assert !matrix.column_is_occupied(1)
+    assert matrix.column_is_occupied(2)
+    assert matrix.row_is_occupied(0)
+    assert matrix.row_is_occupied(1)
+    assert !matrix.row_is_occupied(2)
+}
+
+test "grid: cell_occupancy auto_placed_item_only_advances_cursor_in_first_secondary_track" {
+    let axes: [AbsoluteAxis; 2] = [.Horizontal, .Vertical]
+    for ai in 0..2 {
+        let axis = axes[ai]
+        let matrix = CellOccupancyMatrix.with_track_counts(
+            TrackCounts.from_raw(0, 4, 0),
+            TrackCounts.from_raw(0, 4, 0),
+        )
+        matrix.mark_area_as(axis, grid_test_line_oz(1, 3), grid_test_line_oz(1, 4), .AutoPlaced)
+
+        assert matrix.auto_placement_cursor(axis, OriginZeroLine { raw: 1 }) == .Some(OriginZeroLine { raw: 3 })
+        assert matrix.auto_placement_cursor(axis, OriginZeroLine { raw: 2 }) == .None
+        assert matrix.auto_placement_cursor(axis, OriginZeroLine { raw: 3 }) == .None
+        assert !matrix.line_area_is_unoccupied(axis, grid_test_line_oz(1, 3), grid_test_line_oz(2, 4))
+    }
+}
+
+test "grid: cell_occupancy cursors_survive_interval_merging_and_grid_expansion" {
+    let axes: [AbsoluteAxis; 2] = [.Horizontal, .Vertical]
+    for ai in 0..2 {
+        let axis = axes[ai]
+        let matrix = CellOccupancyMatrix.with_track_counts(
+            TrackCounts.from_raw(0, 4, 0),
+            TrackCounts.from_raw(0, 4, 0),
+        )
+        matrix.mark_area_as(axis, grid_test_line_oz(2, 4), grid_test_line_oz(1, 2), .AutoPlaced)
+        matrix.mark_area_as(axis, grid_test_line_oz(4, 8), grid_test_line_oz(0, 2), .AutoPlaced)
+        matrix.mark_area_as(axis, grid_test_line_oz(8, 10), grid_test_line_oz(1, 2), .DefinitelyPlaced)
+        matrix.mark_area_as(axis, grid_test_line_oz(-3, -1), grid_test_line_oz(-2, -1), .AutoPlaced)
+        matrix.mark_area_as(axis, grid_test_line_oz(12, 14), grid_test_line_oz(7, 8), .AutoPlaced)
+        matrix.mark_area_as(axis, grid_test_line_oz(0, 1), grid_test_line_oz(1, 2), .AutoPlaced)
+
+        assert matrix.auto_placement_cursor(axis, OriginZeroLine { raw: 1 }) == .Some(OriginZeroLine { raw: 4 })
+        assert matrix.auto_placement_cursor(axis, OriginZeroLine { raw: 0 }) == .Some(OriginZeroLine { raw: 8 })
+        assert matrix.auto_placement_cursor(axis, OriginZeroLine { raw: -2 }) == .Some(OriginZeroLine { raw: -1 })
+        assert matrix.auto_placement_cursor(axis, OriginZeroLine { raw: 7 }) == .Some(OriginZeroLine { raw: 14 })
+        let none_tracks: [i16; 4] = [-3, -1, 2, 8]
+        for ni in 0..4 {
+            assert matrix.auto_placement_cursor(axis, OriginZeroLine { raw: none_tracks[ni] }) == .None
+        }
+    }
+}
+
+test "grid: cell_occupancy alternating_spans_merge_occupancy_and_skip_the_occupied_prefix" {
+    let axes: [AbsoluteAxis; 2] = [.Horizontal, .Vertical]
+    for ai in 0..2 {
+        let axis = axes[ai]
+        let matrix = CellOccupancyMatrix.with_track_counts(
+            TrackCounts.from_raw(0, 0, 0),
+            TrackCounts.from_raw(0, 0, 0),
+        )
+        let i: i16 = 0
+        while i < 128 {
+            matrix.mark_area_as(axis, grid_test_line_oz(i, i + 1), grid_test_line_oz(i % 2, 2), .AutoPlaced)
+            i += 1
+        }
+        let sec_intervals = match axis.other_axis() {
+            .Horizontal => matrix.column_intervals[1].intervals.view_of()
+            .Vertical => matrix.row_intervals[1].intervals.view_of()
+        }
+        assert sec_intervals.len() == 1
+        assert sec_intervals[0] == grid_test_interval(0, 128, .AutoPlaced)
+        assert matrix.line_area_collision_jump(axis, grid_test_line_oz(0, 1), grid_test_line_oz(1, 2))
+            == .Some(OriginZeroLine { raw: 128 })
+    }
+}
+
+test "grid: cell_occupancy collision_jump_returns_next_search_position" {
+    let matrix = CellOccupancyMatrix.with_track_counts(
+        TrackCounts.from_raw(0, 4, 0),
+        TrackCounts.from_raw(0, 4, 0),
+    )
+    matrix.mark_area_as(.Horizontal, grid_test_line_oz(1, 3), grid_test_line_oz(0, 1), .AutoPlaced)
+
+    assert matrix.line_area_collision_jump(.Horizontal, grid_test_line_oz(0, 2), grid_test_line_oz(0, 1))
+        == .Some(OriginZeroLine { raw: 3 })
+    assert matrix.line_area_collision_jump(.Horizontal, grid_test_line_oz(0, 4), grid_test_line_oz(0, 1))
+        == .Some(OriginZeroLine { raw: 3 })
+    assert matrix.line_area_collision_jump(.Horizontal, grid_test_line_oz(0, 4), grid_test_line_oz(1, 2))
+        == .None
+}
+
+test "grid: cell_occupancy occupied_track_jump_skips_non_empty_tracks" {
+    let matrix = CellOccupancyMatrix.with_track_counts(
+        TrackCounts.from_raw(0, 4, 0),
+        TrackCounts.from_raw(0, 4, 0),
+    )
+    matrix.mark_area_as(.Horizontal, grid_test_line_oz(0, 1), grid_test_line_oz(1, 2), .AutoPlaced)
+
+    assert matrix.occupied_track_jump(.Vertical, grid_test_line_oz(0, 4)) == .Some(OriginZeroLine { raw: 2 })
+    assert matrix.occupied_track_jump(.Vertical, grid_test_line_oz(2, 4)) == .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. NamedLineResolver tests (9 tests)
+// ---------------------------------------------------------------------------
+
+priv fn grid_test_named_resolver(explicit_track_count: u16) -> NamedLineResolver {
+    let r = NamedLineResolver.new(Style.default(), 0, 0)
+    r.set_explicit_column_count(explicit_track_count)
+    r
+}
+
+priv fn grid_test_resolved_start_line(r: NamedLineResolver, move placement: GridPlacement) -> i16 {
+    let resolved = r.resolve_column_names(Line { start: move placement, end: .Auto })
+    match resolved.start {
+        .Line(l) => l.as_i16()
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn grid_test_resolved_end_line(r: NamedLineResolver, move placement: GridPlacement) -> i16 {
+    let resolved = r.resolve_column_names(Line { start: .Auto, end: move placement })
+    match resolved.end {
+        .Line(l) => l.as_i16()
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn grid_test_area_resolver(col_names: Vec<Vec<str>>) -> NamedLineResolver {
+    let areas: Vec<GridTemplateArea> = []
+    areas.push(GridTemplateArea {
+        name: "area"
+        row_start: 1
+        row_end: 2
+        column_start: 2
+        column_end: 4
+    })
+    let style = Style {
+        grid_template_column_names: col_names.clone()
+        grid_template_areas: .Some(GridTemplateAreas { areas: move areas, row_count: 1, column_count: 4 })
+    }
+    let r = NamedLineResolver.new(style, 0, 0)
+    r.set_explicit_column_count(4)
+    r.set_explicit_row_count(1)
+    r
+}
+
+priv fn str_vec1(s: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(s.clone())
+    v
+}
+
+priv fn empty_str_vec() -> Vec<str> {
+    []
+}
+
+test "grid: named extreme_missing_named_line_indices_do_not_overflow" {
+    let r = grid_test_named_resolver(10_000)
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("missing", std.i16.MAX))
+        == OriginZeroLine { raw: MAX_OZ_LINE }.into_grid_line(10_000).as_i16()
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("missing", std.i16.MIN))
+        == OriginZeroLine { raw: MIN_OZ_LINE }.into_grid_line(10_000).as_i16()
+}
+
+test "grid: named large_named_span_does_not_wrap_negative" {
+    let r = grid_test_named_resolver(10_000)
+    let resolved = r.resolve_column_names(Line {
+        start: GridPlacement.from_line_index(1)
+        end: GridPlacement.named_span("missing", std.u16.MAX)
+    })
+    assert resolved.end == .Line(OriginZeroLine { raw: MAX_OZ_LINE }.into_grid_line(10_000))
+}
+
+test "grid: named area_lines_saturate_when_converted_to_grid_lines" {
+    let areas: Vec<GridTemplateArea> = []
+    areas.push(GridTemplateArea {
+        name: "area"
+        row_start: 1
+        row_end: 2
+        column_start: std.u16.MAX
+        column_end: std.u16.MAX
+    })
+    let style = Style {
+        grid_template_areas: .Some(GridTemplateAreas {
+            areas: move areas
+            row_count: 1
+            column_count: std.u16.MAX
+        })
+    }
+    let r = NamedLineResolver.new(style, 0, 0)
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-start", 1))
+        == OriginZeroLine { raw: MAX_OZ_LINE }.into_grid_line(0).as_i16()
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area", 0))
+        == OriginZeroLine { raw: MAX_OZ_LINE }.into_grid_line(0).as_i16()
+}
+
+test "grid: named bare_ident_resolves_to_area_edge" {
+    let names: Vec<Vec<str>> = []
+    for _ in 0..5 { names.push(empty_str_vec()) }
+    let r = grid_test_area_resolver(names)
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area", 0)) == 2
+    assert grid_test_resolved_end_line(r, GridPlacement.named_line("area", 0)) == 4
+
+    let rows = r.resolve_row_names(Line {
+        start: GridPlacement.named_line("area", 0)
+        end: GridPlacement.named_line("area", 0)
+    })
+    assert rows.start == .Line(GridLine.from_i16(1))
+    assert rows.end == .Line(GridLine.from_i16(2))
+}
+
+test "grid: named bare_ident_resolves_to_edge_of_implicitly_named_area" {
+    let names: Vec<Vec<str>> = []
+    names.push(empty_str_vec())
+    names.push(str_vec1("foo-start"))
+    names.push(str_vec1("foo-start"))
+    names.push(str_vec1("foo-end"))
+    names.push(str_vec1("foo-end"))
+    let r = grid_test_area_resolver(names)
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("foo", 0)) == 2
+    assert grid_test_resolved_end_line(r, GridPlacement.named_line("foo", 0)) == 4
+}
+
+test "grid: named area_edges_are_lines_named_with_start_and_end_suffixes" {
+    let names: Vec<Vec<str>> = []
+    for _ in 0..5 { names.push(empty_str_vec()) }
+    let r = grid_test_area_resolver(names)
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-start", 0)) == 2
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-start", 1)) == 2
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-end", 1)) == 4
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-end", -1)) == 4
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-start", 2)) == 6
+}
+
+test "grid: named area_edges_are_merged_with_explicitly_named_lines" {
+    let names: Vec<Vec<str>> = []
+    names.push(str_vec1("area-start"))
+    names.push(empty_str_vec())
+    names.push(str_vec1("area-start"))
+    names.push(str_vec1("area-end"))
+    names.push(str_vec1("area-end"))
+    let r = grid_test_area_resolver(names)
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-start", 1)) == 1
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-start", 2)) == 2
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-start", 3)) == 3
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-start", -1)) == 3
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-start", 4)) == 6
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-end", 1)) == 4
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-end", 2)) == 5
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area-end", 3)) == 6
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area", 0)) == 1
+    assert grid_test_resolved_end_line(r, GridPlacement.named_line("area", 0)) == 4
+
+    let span = r.resolve_column_names(Line {
+        start: GridPlacement.from_line_index(1)
+        end: GridPlacement.named_span("area-start", 2)
+    })
+    assert span.end == .Line(GridLine.from_i16(3))
+}
+
+test "grid: named area_edges_are_only_matched_by_bare_idents" {
+    let names: Vec<Vec<str>> = []
+    for _ in 0..5 { names.push(empty_str_vec()) }
+    let r = grid_test_area_resolver(names)
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area", 1)) == 6
+    assert grid_test_resolved_start_line(r, GridPlacement.named_line("area", 2)) == 7
+
+    let span = r.resolve_column_names(Line {
+        start: GridPlacement.from_line_index(1)
+        end: GridPlacement.named_span("area", 0)
+    })
+    assert span.end == .Line(GridLine.from_i16(6))
+}
+
+test "grid: named area_edge_is_the_first_line_with_the_edge_name" {
+    let names1: Vec<Vec<str>> = []
+    names1.push(empty_str_vec())
+    names1.push(empty_str_vec())
+    names1.push(str_vec1("area-start"))
+    names1.push(empty_str_vec())
+    names1.push(str_vec1("area-end"))
+    let r1 = grid_test_area_resolver(names1)
+    assert grid_test_resolved_start_line(r1, GridPlacement.named_line("area", 0)) == 2
+    assert grid_test_resolved_end_line(r1, GridPlacement.named_line("area", 0)) == 4
+    assert grid_test_resolved_start_line(r1, GridPlacement.named_line("area-start", 1)) == 2
+    assert grid_test_resolved_start_line(r1, GridPlacement.named_line("area-start", 2)) == 3
+    assert grid_test_resolved_start_line(r1, GridPlacement.named_line("area-end", 2)) == 5
+
+    let names2: Vec<Vec<str>> = []
+    names2.push(empty_str_vec())
+    names2.push(str_vec1("area-start"))
+    names2.push(empty_str_vec())
+    names2.push(str_vec1("area-end"))
+    names2.push(empty_str_vec())
+    let r2 = grid_test_area_resolver(names2)
+    assert grid_test_resolved_start_line(r2, GridPlacement.named_line("area", 0)) == 2
+    assert grid_test_resolved_end_line(r2, GridPlacement.named_line("area", 0)) == 4
+    assert grid_test_resolved_start_line(r2, GridPlacement.named_line("area-start", 1)) == 2
+    assert grid_test_resolved_start_line(r2, GridPlacement.named_line("area-start", 2)) == 6
+    assert grid_test_resolved_start_line(r2, GridPlacement.named_line("area-end", 2)) == 6
+}
+
+// ---------------------------------------------------------------------------
+// 3. Explicit grid tests (17 tests)
+// ---------------------------------------------------------------------------
+
+priv fn grid_test_dummy_calc(_h: CalcHandle, _b: f32) -> f32 {
+    42.42
+}
+
+priv fn grid_test_intrinsic_auto_repeat_cols(
+    move cols: Vec<GridTemplateComponent>,
+    intrinsic_sizes: Option<[f32]>,
+) -> (u16, u16) {
+    let style = Style {
+        display: .Grid
+        size: Size { width: Dimension.length(300.0), height: Dimension.auto() }
+        gap: Size { width: LengthPercentage.length(10.0), height: LengthPercentage.length(10.0) }
+        grid_template_columns: move cols
+    }
+    compute_explicit_grid_size_in_axis(
+        style,
+        .Some(300.0),
+        .MaxRepetitionsThatDoNotOverflow,
+        grid_test_dummy_calc,
+        .Horizontal,
+        intrinsic_sizes,
+    )
+}
+
+test "grid: explicit_grid_sizing_no_repeats" {
+    let grid_style = grid_test_into_grid(600.0, 600.0, 2, 4)
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style,
+        grid_style.size.width.into_option(),
+        .MaxRepetitionsThatDoNotOverflow,
+        grid_test_dummy_calc,
+        .Horizontal,
+        .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style,
+        grid_style.size.height.into_option(),
+        .MaxRepetitionsThatDoNotOverflow,
+        grid_test_dummy_calc,
+        .Vertical,
+        .None,
+    )
+    assert col_count == 2
+    assert row_count == 4
+    assert auto_col_reps == 0
+    assert auto_row_reps == 0
+}
+
+test "grid: explicit_grid_sizing_intrinsic_auto_repeat" {
+    let sz: [f32; 1] = [52.0]
+
+    let t1: Vec<TrackSizingFunction> = []
+    t1.push(TRACK_AUTO)
+    let c1: Vec<GridTemplateComponent> = []
+    c1.push(repeat_auto_fill(move t1))
+    assert grid_test_intrinsic_auto_repeat_cols(move c1, .Some(sz[..])) == (5, 5)
+
+    let t2: Vec<TrackSizingFunction> = []
+    t2.push(TRACK_MIN_CONTENT)
+    let c2: Vec<GridTemplateComponent> = []
+    c2.push(repeat_auto_fit(move t2))
+    assert grid_test_intrinsic_auto_repeat_cols(move c2, .Some(sz[..])) == (5, 5)
+
+    let t3: Vec<TrackSizingFunction> = []
+    t3.push(minmax(MIN_TRACK_MIN_CONTENT, MAX_TRACK_MAX_CONTENT))
+    let c3: Vec<GridTemplateComponent> = []
+    c3.push(repeat_auto_fill(move t3))
+    assert grid_test_intrinsic_auto_repeat_cols(move c3, .Some(sz[..])) == (5, 5)
+
+    let t4: Vec<TrackSizingFunction> = []
+    t4.push(TrackSizingFunction.fit_content(LengthPercentage.length(80.0)))
+    let c4: Vec<GridTemplateComponent> = []
+    c4.push(repeat_auto_fill(move t4))
+    assert grid_test_intrinsic_auto_repeat_cols(move c4, .Some(sz[..])) == (5, 5)
+}
+
+test "grid: explicit_grid_sizing_intrinsic_auto_repeat_mixed_tracks" {
+    let sz1: [f32; 3] = [30.0, 0.0, 40.0]
+    let t1: Vec<TrackSizingFunction> = []
+    t1.push(TRACK_AUTO)
+    t1.push(TrackSizingFunction.length(60.0))
+    t1.push(TRACK_MAX_CONTENT)
+    let c1: Vec<GridTemplateComponent> = []
+    c1.push(GridTemplateComponent.length(20.0))
+    c1.push(repeat_auto_fill(move t1))
+    assert grid_test_intrinsic_auto_repeat_cols(move c1, .Some(sz1[..])) == (1, 4)
+
+    let sz2: [f32; 1] = [100.0]
+    let t2: Vec<TrackSizingFunction> = []
+    t2.push(minmax(MinTrackSizingFunction.length(52.0), MAX_TRACK_AUTO))
+    let c2: Vec<GridTemplateComponent> = []
+    c2.push(repeat_auto_fill(move t2))
+    assert grid_test_intrinsic_auto_repeat_cols(move c2, .Some(sz2[..])) == (5, 5)
+}
+
+test "grid: explicit_grid_sizing_intrinsic_auto_repeat_invalid" {
+    let sz: [f32; 1] = [52.0]
+
+    let t1: Vec<TrackSizingFunction> = []
+    t1.push(TRACK_AUTO)
+    let c1: Vec<GridTemplateComponent> = []
+    c1.push(repeat_auto_fill(move t1))
+    assert grid_test_intrinsic_auto_repeat_cols(move c1, .None) == (0, 0)
+
+    let t2: Vec<TrackSizingFunction> = []
+    t2.push(TrackSizingFunction.fr(1.0))
+    let c2: Vec<GridTemplateComponent> = []
+    c2.push(repeat_auto_fill(move t2))
+    assert grid_test_intrinsic_auto_repeat_cols(move c2, .Some(sz[..])) == (0, 0)
+
+    let t3: Vec<TrackSizingFunction> = []
+    t3.push(minmax(MIN_TRACK_AUTO, MaxTrackSizingFunction.fr(1.0)))
+    let c3: Vec<GridTemplateComponent> = []
+    c3.push(repeat_auto_fill(move t3))
+    assert grid_test_intrinsic_auto_repeat_cols(move c3, .Some(sz[..])) == (0, 0)
+
+    let t4: Vec<TrackSizingFunction> = []
+    t4.push(TRACK_AUTO)
+    let c4: Vec<GridTemplateComponent> = []
+    c4.push(repeat_auto_fill(move t4))
+    c4.push(GridTemplateComponent.auto())
+    assert grid_test_intrinsic_auto_repeat_cols(move c4, .Some(sz[..])) == (0, 0)
+
+    let t5: Vec<TrackSizingFunction> = []
+    t5.push(TRACK_AUTO)
+    let c5: Vec<GridTemplateComponent> = []
+    c5.push(GridTemplateComponent.fr(1.0))
+    c5.push(repeat_auto_fill(move t5))
+    assert grid_test_intrinsic_auto_repeat_cols(move c5, .Some(sz[..])) == (0, 0)
+
+    let t6a: Vec<TrackSizingFunction> = []
+    t6a.push(TRACK_AUTO)
+    let t6b: Vec<TrackSizingFunction> = []
+    t6b.push(TRACK_AUTO)
+    let c6: Vec<GridTemplateComponent> = []
+    c6.push(repeat_auto_fill(move t6a))
+    c6.push(repeat_count(2, move t6b))
+    assert grid_test_intrinsic_auto_repeat_cols(move c6, .Some(sz[..])) == (0, 0)
+}
+
+test "grid: explicit_grid_sizing_auto_fill_exact_fit" {
+    let ct: Vec<TrackSizingFunction> = []
+    ct.push(TrackSizingFunction.length(40.0))
+    let rt: Vec<TrackSizingFunction> = []
+    rt.push(TrackSizingFunction.length(20.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(repeat_auto_fill(move ct))
+    let rows: Vec<GridTemplateComponent> = []
+    rows.push(repeat_auto_fill(move rt))
+    let grid_style = Style {
+        display: .Grid
+        size: Size.from_lengths(120.0, 80.0)
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+    }
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.width.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.height.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Vertical, .None,
+    )
+    assert col_count == 3
+    assert row_count == 4
+    assert auto_col_reps == 3
+    assert auto_row_reps == 4
+}
+
+test "grid: explicit_grid_sizing_auto_fill_non_exact_fit" {
+    let ct: Vec<TrackSizingFunction> = []
+    ct.push(TrackSizingFunction.length(40.0))
+    let rt: Vec<TrackSizingFunction> = []
+    rt.push(TrackSizingFunction.length(20.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(repeat_auto_fill(move ct))
+    let rows: Vec<GridTemplateComponent> = []
+    rows.push(repeat_auto_fill(move rt))
+    let grid_style = Style {
+        display: .Grid
+        size: Size.from_lengths(140.0, 90.0)
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+    }
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.width.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.height.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Vertical, .None,
+    )
+    assert col_count == 3
+    assert row_count == 4
+    assert auto_col_reps == 3
+    assert auto_row_reps == 4
+}
+
+test "grid: explicit_grid_sizing_auto_fill_min_size_exact_fit" {
+    let ct: Vec<TrackSizingFunction> = []
+    ct.push(TrackSizingFunction.length(40.0))
+    let rt: Vec<TrackSizingFunction> = []
+    rt.push(TrackSizingFunction.length(20.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(repeat_auto_fill(move ct))
+    let rows: Vec<GridTemplateComponent> = []
+    rows.push(repeat_auto_fill(move rt))
+    let grid_style = Style {
+        display: .Grid
+        min_size: Size { width: LengthPercentageAuto.length(120.0), height: LengthPercentageAuto.length(80.0) }
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+    }
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style, .Some(120.0), .MinRepetitionsThatDoOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style, .Some(80.0), .MinRepetitionsThatDoOverflow, grid_test_dummy_calc, .Vertical, .None,
+    )
+    assert col_count == 3
+    assert row_count == 4
+    assert auto_col_reps == 3
+    assert auto_row_reps == 4
+}
+
+test "grid: explicit_grid_sizing_auto_fill_min_size_non_exact_fit" {
+    let ct: Vec<TrackSizingFunction> = []
+    ct.push(TrackSizingFunction.length(40.0))
+    let rt: Vec<TrackSizingFunction> = []
+    rt.push(TrackSizingFunction.length(20.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(repeat_auto_fill(move ct))
+    let rows: Vec<GridTemplateComponent> = []
+    rows.push(repeat_auto_fill(move rt))
+    let grid_style = Style {
+        display: .Grid
+        min_size: Size { width: LengthPercentageAuto.length(140.0), height: LengthPercentageAuto.length(90.0) }
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+    }
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style, .Some(140.0), .MinRepetitionsThatDoOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style, .Some(90.0), .MinRepetitionsThatDoOverflow, grid_test_dummy_calc, .Vertical, .None,
+    )
+    assert col_count == 4
+    assert row_count == 5
+    assert auto_col_reps == 4
+    assert auto_row_reps == 5
+}
+
+test "grid: explicit_grid_sizing_auto_fill_multiple_repeated_tracks" {
+    let ct: Vec<TrackSizingFunction> = []
+    ct.push(TrackSizingFunction.length(40.0))
+    ct.push(TrackSizingFunction.length(20.0))
+    let rt: Vec<TrackSizingFunction> = []
+    rt.push(TrackSizingFunction.length(20.0))
+    rt.push(TrackSizingFunction.length(10.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(repeat_auto_fill(move ct))
+    let rows: Vec<GridTemplateComponent> = []
+    rows.push(repeat_auto_fill(move rt))
+    let grid_style = Style {
+        display: .Grid
+        size: Size.from_lengths(140.0, 100.0)
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+    }
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.width.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.height.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Vertical, .None,
+    )
+    assert col_count == 4
+    assert row_count == 6
+    assert auto_col_reps == 2
+    assert auto_row_reps == 3
+}
+
+test "grid: explicit_grid_sizing_auto_fill_gap" {
+    let ct: Vec<TrackSizingFunction> = []
+    ct.push(TrackSizingFunction.length(40.0))
+    let rt: Vec<TrackSizingFunction> = []
+    rt.push(TrackSizingFunction.length(20.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(repeat_auto_fill(move ct))
+    let rows: Vec<GridTemplateComponent> = []
+    rows.push(repeat_auto_fill(move rt))
+    let grid_style = Style {
+        display: .Grid
+        size: Size.from_lengths(140.0, 100.0)
+        gap: Size { width: LengthPercentage.length(20.0), height: LengthPercentage.length(20.0) }
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+    }
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.width.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.height.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Vertical, .None,
+    )
+    assert col_count == 2
+    assert row_count == 3
+    assert auto_col_reps == 2
+    assert auto_row_reps == 3
+}
+
+test "grid: explicit_grid_sizing_no_defined_size" {
+    let ct: Vec<TrackSizingFunction> = []
+    ct.push(TrackSizingFunction.length(40.0))
+    ct.push(TrackSizingFunction.percent(0.5))
+    ct.push(TrackSizingFunction.length(20.0))
+    let rt: Vec<TrackSizingFunction> = []
+    rt.push(TrackSizingFunction.length(20.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(repeat_auto_fill(move ct))
+    let rows: Vec<GridTemplateComponent> = []
+    rows.push(repeat_auto_fill(move rt))
+    let grid_style = Style {
+        display: .Grid
+        gap: Size { width: LengthPercentage.length(20.0), height: LengthPercentage.length(20.0) }
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+    }
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style, .None, .MinRepetitionsThatDoOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style, .None, .MinRepetitionsThatDoOverflow, grid_test_dummy_calc, .Vertical, .None,
+    )
+    assert col_count == 3
+    assert row_count == 1
+    assert auto_col_reps == 1
+    assert auto_row_reps == 1
+}
+
+test "grid: explicit_grid_sizing_mix_repeated_and_non_repeated" {
+    let ct: Vec<TrackSizingFunction> = []
+    ct.push(TrackSizingFunction.length(40.0))
+    let rt: Vec<TrackSizingFunction> = []
+    rt.push(TrackSizingFunction.length(20.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(GridTemplateComponent.length(20.0))
+    cols.push(repeat_auto_fill(move ct))
+    let rows: Vec<GridTemplateComponent> = []
+    rows.push(GridTemplateComponent.length(40.0))
+    rows.push(repeat_auto_fill(move rt))
+    let grid_style = Style {
+        display: .Grid
+        size: Size.from_lengths(140.0, 100.0)
+        gap: Size { width: LengthPercentage.length(20.0), height: LengthPercentage.length(20.0) }
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+    }
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.width.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style, grid_style.size.height.into_option(), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Vertical, .None,
+    )
+    assert col_count == 3
+    assert row_count == 2
+    assert auto_col_reps == 2
+    assert auto_row_reps == 1
+}
+
+test "grid: explicit_grid_sizing_mix_with_padding" {
+    let ct: Vec<TrackSizingFunction> = []
+    ct.push(TrackSizingFunction.length(20.0))
+    let rt: Vec<TrackSizingFunction> = []
+    rt.push(TrackSizingFunction.length(20.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(repeat_auto_fill(move ct))
+    let rows: Vec<GridTemplateComponent> = []
+    rows.push(repeat_auto_fill(move rt))
+    let grid_style = Style {
+        display: .Grid
+        size: Size.from_lengths(120.0, 120.0)
+        padding: Rect {
+            left: LengthPercentage.length(10.0)
+            right: LengthPercentage.length(10.0)
+            top: LengthPercentage.length(20.0)
+            bottom: LengthPercentage.length(20.0)
+        }
+        grid_template_columns: move cols
+        grid_template_rows: move rows
+    }
+    let (auto_col_reps, col_count) = compute_explicit_grid_size_in_axis(
+        grid_style, .Some(100.0), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    let (auto_row_reps, row_count) = compute_explicit_grid_size_in_axis(
+        grid_style, .Some(80.0), .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Vertical, .None,
+    )
+    assert col_count == 5
+    assert row_count == 4
+    assert auto_col_reps == 5
+    assert auto_row_reps == 4
+}
+
+test "grid: auto_repeat_clamping_preserves_template_source_order" {
+    let t1a: Vec<TrackSizingFunction> = []
+    t1a.push(TrackSizingFunction.length(2.0))
+    let t1b: Vec<TrackSizingFunction> = []
+    t1b.push(TrackSizingFunction.length(37.0))
+    let c1: Vec<GridTemplateComponent> = []
+    c1.push(repeat_auto_fill(move t1a))
+    c1.push(repeat_count(10_000, move t1b))
+    let auto_repeat_first = Style { display: .Grid, grid_template_columns: move c1 }
+
+    let (reps1, tc1) = compute_explicit_grid_size_in_axis(
+        auto_repeat_first, .None, .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    assert reps1 == 1
+    assert tc1 == 10_000
+
+    let tracks: Vec<GridTrack> = []
+    initialize_grid_tracks(
+        mut tracks,
+        TrackCounts.from_raw(0, tc1, 0),
+        auto_repeat_first,
+        .Horizontal,
+        reps1,
+        { _i => false },
+    )
+    assert tracks[1].min_track_sizing_function == MinTrackSizingFunction.length(2.0)
+    assert tracks[3].min_track_sizing_function == MinTrackSizingFunction.length(37.0)
+
+    let t2a: Vec<TrackSizingFunction> = []
+    t2a.push(TrackSizingFunction.length(37.0))
+    let t2b: Vec<TrackSizingFunction> = []
+    t2b.push(TrackSizingFunction.length(2.0))
+    let c2: Vec<GridTemplateComponent> = []
+    c2.push(repeat_count(10_000, move t2a))
+    c2.push(repeat_auto_fill(move t2b))
+    let auto_repeat_last = Style { display: .Grid, grid_template_columns: move c2 }
+
+    let (reps2, tc2) = compute_explicit_grid_size_in_axis(
+        auto_repeat_last, .None, .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    assert reps2 == 0
+    assert tc2 == 10_000
+}
+
+test "grid: explicit_grid_sizing_auto_fit_calc_min_track" {
+    let calc_handle = CalcHandle.from_index(0)
+    let counts: [RepetitionCount; 2] = [.AutoFit, .AutoFill]
+    for ci in 0..2 {
+        let count = counts[ci]
+        let t: Vec<TrackSizingFunction> = []
+        t.push(minmax(MinTrackSizingFunction.calc(calc_handle), MaxTrackSizingFunction.fr(1.0)))
+        let cols: Vec<GridTemplateComponent> = []
+        cols.push(repeat_tracks(count, move t))
+        let grid_style = Style {
+            display: .Grid
+            size: Size { width: Dimension.length(800.0), height: Dimension.auto() }
+            gap: Size { width: LengthPercentage.length(8.0), height: LP_ZERO }
+            grid_template_columns: move cols
+        }
+        let r1 = compute_explicit_grid_size_in_axis(
+            grid_style,
+            .Some(800.0),
+            .MaxRepetitionsThatDoNotOverflow,
+            { h, basis =>
+                assert h == calc_handle
+                f32_min(basis, 300.0)
+            },
+            .Horizontal,
+            .None,
+        )
+        assert r1 == (2, 2)
+
+        let r2 = compute_explicit_grid_size_in_axis(
+            grid_style,
+            .Some(250.0),
+            .MaxRepetitionsThatDoNotOverflow,
+            { h, basis =>
+                assert h == calc_handle
+                f32_min(basis, 300.0)
+            },
+            .Horizontal,
+            .None,
+        )
+        assert r2 == (1, 1)
+    }
+}
+
+test "grid: explicit_track_count_accumulation_saturates" {
+    let t1: Vec<TrackSizingFunction> = Vec.with_capacity(32_769)
+    let t2: Vec<TrackSizingFunction> = Vec.with_capacity(32_769)
+    for _ in 0..32_769 {
+        t1.push(TrackSizingFunction.length(1.0))
+        t2.push(TrackSizingFunction.length(1.0))
+    }
+    let t3: Vec<TrackSizingFunction> = []
+    t3.push(TrackSizingFunction.length(1.0))
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(repeat_count(std.u16.MAX, move t1))
+    cols.push(repeat_count(std.u16.MAX, move t2))
+    cols.push(repeat_auto_fill(move t3))
+    let grid_style = Style { display: .Grid, grid_template_columns: move cols }
+
+    let res = compute_explicit_grid_size_in_axis(
+        grid_style, .None, .MaxRepetitionsThatDoNotOverflow, grid_test_dummy_calc, .Horizontal, .None,
+    )
+    assert res == (0, 10_000)
+}
+
+test "grid: test_initialize_grid_tracks" {
+    let minpx0 = MinTrackSizingFunction.length(0.0)
+    let minpx20 = MinTrackSizingFunction.length(20.0)
+    let minpx100 = MinTrackSizingFunction.length(100.0)
+    let maxpx0 = MaxTrackSizingFunction.length(0.0)
+    let maxpx20 = MaxTrackSizingFunction.length(20.0)
+    let maxpx100 = MaxTrackSizingFunction.length(100.0)
+
+    let cols: Vec<GridTemplateComponent> = []
+    cols.push(GridTemplateComponent.length(100.0))
+    cols.push(GridTemplateComponent.minmax(minpx100, MaxTrackSizingFunction.fr(2.0)))
+    cols.push(GridTemplateComponent.fr(1.0))
+    let auto_cols: Vec<TrackSizingFunction> = []
+    auto_cols.push(TRACK_AUTO)
+    auto_cols.push(TrackSizingFunction.length(100.0))
+
+    let grid_style = Style {
+        display: .Grid
+        gap: Size { width: LengthPercentage.length(20.0), height: LengthPercentage.length(20.0) }
+        grid_template_columns: move cols
+        grid_auto_columns: move auto_cols
+    }
+    let track_counts = TrackCounts.from_raw(3, 3, 3)
+
+    let tracks: Vec<GridTrack> = []
+    initialize_grid_tracks(mut tracks, track_counts, grid_style, .Horizontal, 0, { _i => false })
+
+    let expected_kinds: [GridTrackKind; 19] = [
+        .Gutter,
+        .Track, .Gutter, .Track, .Gutter, .Track, .Gutter,
+        .Track, .Gutter, .Track, .Gutter, .Track, .Gutter,
+        .Track, .Gutter, .Track, .Gutter, .Track, .Gutter,
+    ]
+    let expected_mins: [MinTrackSizingFunction; 19] = [
+        minpx0,
+        minpx100, minpx20, MIN_TRACK_AUTO, minpx20, minpx100, minpx20,
+        minpx100, minpx20, minpx100, minpx20, MIN_TRACK_AUTO, minpx20,
+        MIN_TRACK_AUTO, minpx20, minpx100, minpx20, MIN_TRACK_AUTO, minpx0,
+    ]
+    let expected_maxs: [MaxTrackSizingFunction; 19] = [
+        maxpx0,
+        maxpx100, maxpx20, MAX_TRACK_AUTO, maxpx20, maxpx100, maxpx20,
+        maxpx100, maxpx20, MaxTrackSizingFunction.fr(2.0), maxpx20, MaxTrackSizingFunction.fr(1.0), maxpx20,
+        MAX_TRACK_AUTO, maxpx20, maxpx100, maxpx20, MAX_TRACK_AUTO, maxpx0,
+    ]
+
+    assert tracks.len() == 19
+    for idx in 0..19 {
+        assert tracks[idx].kind == expected_kinds[idx]
+        assert tracks[idx].min_track_sizing_function == expected_mins[idx]
+        assert tracks[idx].max_track_sizing_function == expected_maxs[idx]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Implicit grid tests (4 tests)
+// ---------------------------------------------------------------------------
+
+priv fn grid_test_estimate(
+    explicit_col_count: u16,
+    explicit_row_count: u16,
+    child_styles: [Style],
+) -> (TrackCounts, TrackCounts) {
+    let r = NamedLineResolver.new(Style.default(), 0, 0)
+    r.set_explicit_column_count(explicit_col_count)
+    r.set_explicit_row_count(explicit_row_count)
+    let placements = grid_test_resolve_named_lines(child_styles, r, explicit_col_count, explicit_row_count)
+    compute_grid_size_estimate(explicit_col_count, explicit_row_count, placements.view_of())
+}
+
+test "grid: implicit child_min_max_line_auto" {
+    let oz = line_grid_placement_into_origin_zero_ignoring_named(
+        Line { start: grid_line(5), end: grid_span(6) },
+        6,
+    )
+    let (min_col, max_col, span) = child_min_line_max_line_span(oz)
+    assert min_col == OriginZeroLine { raw: 4 }
+    assert max_col == OriginZeroLine { raw: 10 }
+    assert span == 1
+}
+
+test "grid: implicit child_min_max_line_negative_track" {
+    let oz = line_grid_placement_into_origin_zero_ignoring_named(
+        Line { start: grid_line(-5), end: grid_span(3) },
+        6,
+    )
+    let (min_col, max_col, span) = child_min_line_max_line_span(oz)
+    assert min_col == OriginZeroLine { raw: 2 }
+    assert max_col == OriginZeroLine { raw: 5 }
+    assert span == 1
+}
+
+test "grid: implicit explicit_grid_sizing_with_children" {
+    let explicit_col_count: u16 = 6
+    let explicit_row_count: u16 = 8
+    let child_styles: Vec<Style> = []
+    child_styles.push(grid_test_into_child(grid_line(1), grid_span(2), grid_line(2), .Auto))
+    child_styles.push(grid_test_into_child(grid_line(-4), .Auto, grid_line(-2), .Auto))
+    let (inline_tc, block_tc) = grid_test_estimate(explicit_col_count, explicit_row_count, child_styles.view_of())
+    assert inline_tc == TrackCounts.from_raw(0, explicit_col_count, 0)
+    assert block_tc == TrackCounts.from_raw(0, explicit_row_count, 0)
+}
+
+test "grid: implicit negative_implicit_grid_sizing" {
+    let explicit_col_count: u16 = 4
+    let explicit_row_count: u16 = 4
+    let child_styles: Vec<Style> = []
+    child_styles.push(grid_test_into_child(grid_line(-6), grid_span(2), grid_line(-8), .Auto))
+    child_styles.push(grid_test_into_child(grid_line(4), .Auto, grid_line(3), .Auto))
+    let (inline_tc, block_tc) = grid_test_estimate(explicit_col_count, explicit_row_count, child_styles.view_of())
+    assert inline_tc == TrackCounts.from_raw(1, explicit_col_count, 0)
+    assert block_tc == TrackCounts.from_raw(3, explicit_row_count, 0)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Placement algorithm tests (13 tests)
+// ---------------------------------------------------------------------------
+
+priv fn check_placement_runner(
+    explicit_col_count: u16,
+    explicit_row_count: u16,
+    ids: [u64],
+    styles: [Style],
+    expected_placements: [(i16, i16, i16, i16)],
+    expected_col_counts: TrackCounts,
+    expected_row_counts: TrackCounts,
+    flow: GridAutoFlow,
+) {
+    let name_resolver = NamedLineResolver.new(Style.default(), 0, 0)
+    name_resolver.set_explicit_column_count(explicit_col_count)
+    name_resolver.set_explicit_row_count(explicit_row_count)
+
+    let items = grid_test_items(styles, ids)
+    let placements = grid_test_resolve_named_lines(styles, name_resolver, explicit_col_count, explicit_row_count)
+    let (est_cols, est_rows) = compute_grid_size_estimate(explicit_col_count, explicit_row_count, placements.view_of())
+    let matrix = CellOccupancyMatrix.with_track_counts(est_cols, est_rows)
+
+    place_grid_items(mut matrix, mut items, placements.view_of(), flow)
+
+    assert items.len() == styles.len()
+    for idx in 0..items.len() {
+        assert items[idx].node == NodeId.from_u64(ids[idx])
+        let exp = expected_placements[idx]
+        assert items[idx].column.start.raw == exp.0
+        assert items[idx].column.end.raw == exp.1
+        assert items[idx].row.start.raw == exp.2
+        assert items[idx].row.end.raw == exp.3
+    }
+
+    assert matrix.track_counts(.Vertical) == expected_row_counts
+    assert matrix.track_counts(.Horizontal) == expected_col_counts
+}
+
+test "grid: placement test_only_fixed_placement" {
+    let ids: [u64; 4] = [1, 2, 3, 4]
+    let styles: Vec<Style> = []
+    styles.push(grid_test_into_child(grid_line(1), .Auto, grid_line(1), .Auto))
+    styles.push(grid_test_into_child(grid_line(-4), .Auto, grid_line(-3), .Auto))
+    styles.push(grid_test_into_child(grid_line(-3), .Auto, grid_line(-4), .Auto))
+    styles.push(grid_test_into_child(grid_line(3), grid_span(2), grid_line(5), .Auto))
+    let expected: [(i16, i16, i16, i16); 4] = [
+        (0, 1, 0, 1),
+        (-1, 0, 0, 1),
+        (0, 1, -1, 0),
+        (2, 4, 4, 5),
+    ]
+    check_placement_runner(
+        2, 2, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(1, 2, 2),
+        TrackCounts.from_raw(1, 2, 3),
+        .Row,
+    )
+}
+
+test "grid: placement test_placement_spanning_origin" {
+    let ids: [u64; 4] = [1, 2, 3, 4]
+    let styles: Vec<Style> = []
+    styles.push(grid_test_into_child(grid_line(-1), grid_line(-1), grid_line(-1), grid_line(-1)))
+    styles.push(grid_test_into_child(grid_line(-1), grid_span(2), grid_line(-1), grid_span(2)))
+    styles.push(grid_test_into_child(grid_line(-4), grid_line(-4), grid_line(-4), grid_line(-4)))
+    styles.push(grid_test_into_child(grid_line(-4), grid_span(2), grid_line(-4), grid_span(2)))
+    let expected: [(i16, i16, i16, i16); 4] = [
+        (2, 3, 2, 3),
+        (2, 4, 2, 4),
+        (-1, 0, -1, 0),
+        (-1, 1, -1, 1),
+    ]
+    check_placement_runner(
+        2, 2, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(1, 2, 2),
+        TrackCounts.from_raw(1, 2, 2),
+        .Row,
+    )
+}
+
+test "grid: placement test_only_auto_placement_row_flow" {
+    let ids: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let styles: Vec<Style> = []
+    for _ in 0..8 {
+        styles.push(grid_test_into_child(.Auto, .Auto, .Auto, .Auto))
+    }
+    let expected: [(i16, i16, i16, i16); 8] = [
+        (0, 1, 0, 1), (1, 2, 0, 1),
+        (0, 1, 1, 2), (1, 2, 1, 2),
+        (0, 1, 2, 3), (1, 2, 2, 3),
+        (0, 1, 3, 4), (1, 2, 3, 4),
+    ]
+    check_placement_runner(
+        2, 2, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(0, 2, 0),
+        TrackCounts.from_raw(0, 2, 2),
+        .Row,
+    )
+}
+
+test "grid: placement test_only_auto_placement_column_flow" {
+    let ids: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let styles: Vec<Style> = []
+    for _ in 0..8 {
+        styles.push(grid_test_into_child(.Auto, .Auto, .Auto, .Auto))
+    }
+    let expected: [(i16, i16, i16, i16); 8] = [
+        (0, 1, 0, 1), (0, 1, 1, 2),
+        (1, 2, 0, 1), (1, 2, 1, 2),
+        (2, 3, 0, 1), (2, 3, 1, 2),
+        (3, 4, 0, 1), (3, 4, 1, 2),
+    ]
+    check_placement_runner(
+        2, 2, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(0, 2, 2),
+        TrackCounts.from_raw(0, 2, 0),
+        .Column,
+    )
+}
+
+test "grid: placement test_oversized_item" {
+    let ids: [u64; 1] = [1]
+    let styles: Vec<Style> = []
+    styles.push(grid_test_into_child(grid_span(5), .Auto, .Auto, .Auto))
+    let expected: [(i16, i16, i16, i16); 1] = [(0, 5, 0, 1)]
+    check_placement_runner(
+        2, 2, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(0, 2, 3),
+        TrackCounts.from_raw(0, 2, 0),
+        .Row,
+    )
+}
+
+test "grid: placement test_fixed_in_secondary_axis" {
+    let ids: [u64; 4] = [1, 2, 3, 4]
+    let styles: Vec<Style> = []
+    styles.push(grid_test_into_child(grid_span(2), .Auto, grid_line(1), .Auto))
+    styles.push(grid_test_into_child(.Auto, .Auto, grid_line(2), .Auto))
+    styles.push(grid_test_into_child(.Auto, .Auto, grid_line(1), .Auto))
+    styles.push(grid_test_into_child(.Auto, .Auto, grid_line(4), .Auto))
+    let expected: [(i16, i16, i16, i16); 4] = [
+        (0, 2, 0, 1),
+        (0, 1, 1, 2),
+        (2, 3, 0, 1),
+        (0, 1, 3, 4),
+    ]
+    check_placement_runner(
+        2, 2, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(0, 2, 1),
+        TrackCounts.from_raw(0, 2, 2),
+        .Row,
+    )
+}
+
+test "grid: placement test_definite_in_secondary_axis_with_fully_definite_negative" {
+    let ids: [u64; 3] = [2, 1, 3]
+    let styles: Vec<Style> = []
+    styles.push(grid_test_into_child(.Auto, .Auto, grid_line(2), .Auto))
+    styles.push(grid_test_into_child(grid_line(-4), .Auto, grid_line(2), .Auto))
+    styles.push(grid_test_into_child(.Auto, .Auto, grid_line(1), .Auto))
+    let expected: [(i16, i16, i16, i16); 3] = [
+        (0, 1, 1, 2),
+        (-1, 0, 1, 2),
+        (-1, 0, 0, 1),
+    ]
+    check_placement_runner(
+        2, 2, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(1, 2, 0),
+        TrackCounts.from_raw(0, 2, 0),
+        .Row,
+    )
+}
+
+test "grid: placement test_dense_packing_algorithm" {
+    let ids: [u64; 3] = [1, 2, 3]
+    let styles: Vec<Style> = []
+    styles.push(grid_test_into_child(grid_line(2), .Auto, grid_line(1), .Auto))
+    styles.push(grid_test_into_child(grid_span(2), .Auto, .Auto, .Auto))
+    styles.push(grid_test_into_child(.Auto, .Auto, .Auto, .Auto))
+    let expected: [(i16, i16, i16, i16); 3] = [
+        (1, 2, 0, 1),
+        (2, 4, 0, 1),
+        (0, 1, 0, 1),
+    ]
+    check_placement_runner(
+        4, 4, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(0, 4, 0),
+        TrackCounts.from_raw(0, 4, 0),
+        .RowDense,
+    )
+}
+
+test "grid: placement test_sparse_packing_algorithm" {
+    let ids: [u64; 3] = [1, 2, 3]
+    let styles: Vec<Style> = []
+    styles.push(grid_test_into_child(.Auto, grid_span(3), .Auto, .Auto))
+    styles.push(grid_test_into_child(.Auto, grid_span(3), .Auto, .Auto))
+    styles.push(grid_test_into_child(.Auto, grid_span(1), .Auto, .Auto))
+    let expected: [(i16, i16, i16, i16); 3] = [
+        (0, 3, 0, 1),
+        (0, 3, 1, 2),
+        (3, 4, 1, 2),
+    ]
+    check_placement_runner(
+        4, 4, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(0, 4, 0),
+        TrackCounts.from_raw(0, 4, 0),
+        .Row,
+    )
+}
+
+test "grid: placement test_auto_placement_in_negative_tracks" {
+    let ids: [u64; 3] = [1, 2, 3]
+    let styles: Vec<Style> = []
+    styles.push(grid_test_into_child(grid_line(-5), .Auto, grid_line(1), .Auto))
+    styles.push(grid_test_into_child(.Auto, .Auto, grid_line(2), .Auto))
+    styles.push(grid_test_into_child(.Auto, .Auto, .Auto, .Auto))
+    let expected: [(i16, i16, i16, i16); 3] = [
+        (-2, -1, 0, 1),
+        (-2, -1, 1, 2),
+        (-1, 0, 0, 1),
+    ]
+    check_placement_runner(
+        2, 2, ids[..], styles.view_of(), expected[..],
+        TrackCounts.from_raw(2, 2, 0),
+        TrackCounts.from_raw(0, 2, 0),
+        .RowDense,
+    )
+}
+
+test "grid: placement test_overlarge_placement_is_clamped" {
+    let explicit_col_count: u16 = 9_000
+    let explicit_row_count: u16 = 0
+    let ids: [u64; 1] = [0]
+    let styles: Vec<Style> = []
+    styles.push(grid_test_into_child(grid_line(-19_005), .Auto, .Auto, .Auto))
+
+    let name_resolver = NamedLineResolver.new(Style.default(), 0, 0)
+    name_resolver.set_explicit_column_count(explicit_col_count)
+    name_resolver.set_explicit_row_count(explicit_row_count)
+
+    let items = grid_test_items(styles.view_of(), ids[..])
+    let placements = grid_test_resolve_named_lines(styles.view_of(), name_resolver, explicit_col_count, explicit_row_count)
+    let (est_cols, est_rows) = compute_grid_size_estimate(explicit_col_count, explicit_row_count, placements.view_of())
+    let matrix = CellOccupancyMatrix.with_track_counts(est_cols, est_rows)
+
+    place_grid_items(mut matrix, mut items, placements.view_of(), .Row)
+    assert items[0].column == Line { start: OriginZeroLine { raw: -10_000 }, end: OriginZeroLine { raw: -9_999 } }
+}
+
+test "grid: placement auto_placement_cursor_saturates_at_integer_bounds" {
+    assert advance_placement_position(OriginZeroLine { raw: std.i16.MAX }) == OriginZeroLine { raw: std.i16.MAX }
+}
+
+test "grid: placement indefinite_spans_saturate_at_integer_bounds" {
+    assert resolve_indefinite_grid_span(OriginZeroLine { raw: std.i16.MAX }, 1)
+        == Line { start: OriginZeroLine { raw: std.i16.MAX }, end: OriginZeroLine { raw: std.i16.MAX } }
+}

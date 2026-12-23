@@ -1,0 +1,632 @@
+namespace taffy
+
+/// The maximum number of tracks in each direction from the start of the explicit grid.
+pub const MAX_GRID_TRACKS: u16 = 10_000
+
+/// Represents a grid line position in CSS Grid Line coordinates (1-based positive, -1-based negative, 0 invalid).
+@derive(Copy, Eq, Ord)
+pub struct GridLine {
+    pub raw: i16
+}
+
+pub fn GridLine.from_i16(value: i16) -> GridLine {
+    GridLine { raw: value }
+}
+
+pub fn GridLine.as_i16(g: GridLine) -> i16 {
+    g.raw
+}
+
+/// Controls whether grid items are placed row-wise or column-wise and sparse vs dense.
+@derive(Copy, Eq)
+pub enum GridAutoFlow {
+    Row
+    Column
+    RowDense
+    ColumnDense
+}
+
+pub fn GridAutoFlow.default() -> GridAutoFlow { .Row }
+
+/// Whether grid auto placement uses the dense packing algorithm.
+pub fn GridAutoFlow.is_dense(flow: GridAutoFlow) -> bool {
+    flow is .RowDense | .ColumnDense
+}
+
+/// Whether grid auto placement fills row-wise (`Horizontal`) or column-wise (`Vertical`).
+pub fn GridAutoFlow.primary_axis(flow: GridAutoFlow) -> AbsoluteAxis {
+    match flow {
+        .Row | .RowDense => .Horizontal
+        .Column | .ColumnDense => .Vertical
+    }
+}
+
+/// Controls which axis of a grid lanes container has grid tracks.
+@derive(Copy, Eq)
+pub enum GridLanesDirection {
+    Normal
+    Row
+    Column
+}
+
+pub fn GridLanesDirection.default() -> GridLanesDirection { .Normal }
+
+/// The tie threshold for grid lanes auto-placement (`fit-tolerance`).
+@derive(Copy, Eq)
+pub struct FitTolerance {
+    pub inner: LengthPercentage
+}
+
+// Note: Taffy v0.17.0 calls `item-tolerance` `FitTolerance`.
+
+pub const FIT_TOLERANCE_ZERO: FitTolerance = FitTolerance { inner: LP_ZERO }
+
+pub fn FitTolerance.zero() -> FitTolerance { FIT_TOLERANCE_ZERO }
+pub fn FitTolerance.default() -> FitTolerance { FIT_TOLERANCE_ZERO }
+pub fn FitTolerance.infinite() -> FitTolerance { FitTolerance { inner: LengthPercentage.length(std.f32.INFINITY) } }
+pub fn FitTolerance.length(val: f32) -> FitTolerance { FitTolerance { inner: LengthPercentage.length(val) } }
+pub fn FitTolerance.percent(val: f32) -> FitTolerance { FitTolerance { inner: LengthPercentage.percent(val) } }
+pub fn FitTolerance.calc(handle: CalcHandle) -> FitTolerance { FitTolerance { inner: LengthPercentage.calc(handle) } }
+pub fn FitTolerance.from_lp(lp: LengthPercentage) -> FitTolerance { FitTolerance { inner: lp } }
+pub fn FitTolerance.into_length_percentage(ft: FitTolerance) -> LengthPercentage { ft.inner }
+
+/// A non-named grid placement using CSS `GridLine` coordinates.
+@derive(Copy, Eq)
+pub enum NonNamedGridPlacement {
+    Auto
+    Line(GridLine)
+    Span(u16)
+}
+
+/// Whether a `Line<NonNamedGridPlacement>` is definite (at least one non-zero line index).
+pub fn non_named_placement_is_definite(l: Line<NonNamedGridPlacement>) -> bool {
+    match (l.start, l.end) {
+        (.Line(line), _) if line.raw != 0 => true
+        (_, .Line(line)) if line.raw != 0 => true
+        _ => false
+    }
+}
+
+/// A grid line placement specification (`grid-row-*` / `grid-column-*`).
+@derive(Eq)
+pub enum GridPlacement {
+    /// Place according to auto-placement algorithm
+    Auto
+    /// Place at specified 1-based (or negative) CSS grid line index
+    Line(GridLine)
+    /// Place at specified named grid line with optional occurrence index (0 = unspecified)
+    NamedLine { name: str, index: i16 }
+    /// Span specified number of tracks
+    Span(u16)
+    /// Span until the nth line named `name` (0 = unspecified, treated as 1)
+    NamedSpan { name: str, count: u16 }
+}
+
+pub fn GridPlacement.default() -> GridPlacement { .Auto }
+pub fn GridPlacement.auto() -> GridPlacement { .Auto }
+pub fn GridPlacement.from_line_index(index: i16) -> GridPlacement { .Line(GridLine.from_i16(index)) }
+pub fn GridPlacement.from_span(span: u16) -> GridPlacement { .Span(span) }
+pub fn GridPlacement.named_line(move name: str, index: i16) -> GridPlacement { .NamedLine { name: move name, index } }
+pub fn GridPlacement.named_span(move name: str, count: u16) -> GridPlacement { .NamedSpan { name: move name, count } }
+
+/// Default `Line<GridPlacement>` (`start: Auto, end: Auto`).
+pub fn line_grid_placement_auto() -> Line<GridPlacement> {
+    Line { start: .Auto, end: .Auto }
+}
+
+/// Create a `Line<GridPlacement>` starting at `index` with `end: Auto`.
+pub fn line_grid_placement_from_index(index: i16) -> Line<GridPlacement> {
+    Line { start: GridPlacement.from_line_index(index), end: .Auto }
+}
+
+/// Create a `Line<GridPlacement>` starting with `Span(span)` and `end: Auto`.
+pub fn line_grid_placement_from_span(span: u16) -> Line<GridPlacement> {
+    Line { start: GridPlacement.from_span(span), end: .Auto }
+}
+
+/// Whether the placement is definite in this axis.
+pub fn grid_placement_line_is_definite(l: Line<GridPlacement>) -> bool {
+    match l.start {
+        .Line(line) if line.raw != 0 => { return true }
+        .NamedLine { .. } => { return true }
+        _ => {}
+    }
+    match l.end {
+        .Line(line) if line.raw != 0 => true
+        .NamedLine { .. } => true
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Track sizing functions
+// ---------------------------------------------------------------------------
+
+/// Minimum track sizing function.
+@derive(Copy, Eq)
+pub struct MinTrackSizingFunction {
+    pub raw: CompactLength
+}
+
+pub const MIN_TRACK_ZERO: MinTrackSizingFunction = MinTrackSizingFunction { raw: COMPACT_ZERO }
+pub const MIN_TRACK_AUTO: MinTrackSizingFunction = MinTrackSizingFunction { raw: COMPACT_AUTO }
+pub const MIN_TRACK_MIN_CONTENT: MinTrackSizingFunction = MinTrackSizingFunction { raw: COMPACT_MIN_CONTENT }
+pub const MIN_TRACK_MAX_CONTENT: MinTrackSizingFunction = MinTrackSizingFunction { raw: COMPACT_MAX_CONTENT }
+
+/// Expanded representation of `MinTrackSizingFunction`.
+@derive(Copy, Eq)
+pub enum ExpandedMinTrackSizingFunction {
+    Length(f32)
+    Percent(f32)
+    Auto
+    MinContent
+    MaxContent
+    Calc(CalcHandle)
+}
+
+pub fn MinTrackSizingFunction.zero() -> MinTrackSizingFunction { MIN_TRACK_ZERO }
+pub fn MinTrackSizingFunction.auto() -> MinTrackSizingFunction { MIN_TRACK_AUTO }
+pub fn MinTrackSizingFunction.min_content() -> MinTrackSizingFunction { MIN_TRACK_MIN_CONTENT }
+pub fn MinTrackSizingFunction.max_content() -> MinTrackSizingFunction { MIN_TRACK_MAX_CONTENT }
+pub fn MinTrackSizingFunction.length(val: f32) -> MinTrackSizingFunction { MinTrackSizingFunction { raw: CompactLength.length(val) } }
+pub fn MinTrackSizingFunction.percent(val: f32) -> MinTrackSizingFunction { MinTrackSizingFunction { raw: CompactLength.percent(val) } }
+pub fn MinTrackSizingFunction.calc(handle: CalcHandle) -> MinTrackSizingFunction { MinTrackSizingFunction { raw: CompactLength.calc(handle) } }
+pub fn MinTrackSizingFunction.from_raw(val: CompactLength) -> MinTrackSizingFunction { MinTrackSizingFunction { raw: val } }
+pub fn MinTrackSizingFunction.into_raw(m: MinTrackSizingFunction) -> CompactLength { m.raw }
+pub fn MinTrackSizingFunction.from_lp(lp: LengthPercentage) -> MinTrackSizingFunction { MinTrackSizingFunction { raw: lp.raw } }
+pub fn MinTrackSizingFunction.from_lpa(lpa: LengthPercentageAuto) -> MinTrackSizingFunction { MinTrackSizingFunction { raw: lpa.raw } }
+
+pub fn MinTrackSizingFunction.from_dimension(d: Dimension) -> MinTrackSizingFunction {
+    let t = d.raw.tag()
+    if t == COMPACT_FIT_CONTENT_PX_TAG || t == COMPACT_FIT_CONTENT_PERCENT_TAG || t == COMPACT_FIT_CONTENT_KEYWORD_TAG || t == COMPACT_STRETCH_TAG || t == COMPACT_CONTENT_TAG || d.raw.is_fit_content_calc() {
+        MIN_TRACK_AUTO
+    } else {
+        MinTrackSizingFunction { raw: d.raw }
+    }
+}
+
+pub fn MinTrackSizingFunction.from_max(max_fn: MaxTrackSizingFunction) -> MinTrackSizingFunction {
+    if max_fn.is_fr() || max_fn.is_fit_content() {
+        MIN_TRACK_AUTO
+    } else {
+        MinTrackSizingFunction { raw: max_fn.raw }
+    }
+}
+
+pub fn MinTrackSizingFunction.is_intrinsic(m: MinTrackSizingFunction) -> bool { m.raw.is_intrinsic() }
+pub fn MinTrackSizingFunction.is_min_or_max_content(m: MinTrackSizingFunction) -> bool { m.raw.is_min_or_max_content() }
+pub fn MinTrackSizingFunction.is_fr(m: MinTrackSizingFunction) -> bool { m.raw.is_fr() }
+pub fn MinTrackSizingFunction.is_auto(m: MinTrackSizingFunction) -> bool { m.raw.is_auto() }
+pub fn MinTrackSizingFunction.behaves_as_auto(m: MinTrackSizingFunction, parent_size: Option<f32>) -> bool {
+    m.raw.is_auto() || (parent_size.is_none() && m.raw.uses_percentage())
+}
+pub fn MinTrackSizingFunction.is_min_content(m: MinTrackSizingFunction) -> bool { m.raw.is_min_content() }
+pub fn MinTrackSizingFunction.is_max_content(m: MinTrackSizingFunction) -> bool { m.raw.is_max_content() }
+pub fn MinTrackSizingFunction.uses_percentage(m: MinTrackSizingFunction) -> bool { m.raw.uses_percentage() }
+
+pub fn MinTrackSizingFunction.definite_value(m: MinTrackSizingFunction, parent_size: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    let t = m.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        .Some(m.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        match parent_size {
+            .Some(size) => .Some(m.raw.value() * size)
+            .None => .None
+        }
+    } else if m.raw.is_plain_calc() {
+        match parent_size {
+            .Some(size) => .Some(calc(m.raw.calc_value(), size))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn MinTrackSizingFunction.resolved_percentage_size(m: MinTrackSizingFunction, parent_size: f32, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    m.raw.resolved_percentage_size(parent_size, calc)
+}
+
+pub fn MinTrackSizingFunction.expand(m: MinTrackSizingFunction) -> ExpandedMinTrackSizingFunction {
+    let t = m.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        .Length(m.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        .Percent(m.raw.value())
+    } else if t == COMPACT_AUTO_TAG {
+        .Auto
+    } else if t == COMPACT_MIN_CONTENT_TAG {
+        .MinContent
+    } else if t == COMPACT_MAX_CONTENT_TAG {
+        .MaxContent
+    } else {
+        assert m.raw.is_plain_calc()
+        .Calc(m.raw.calc_value())
+    }
+}
+
+pub fn MinTrackSizingFunction.from_expanded(e: ExpandedMinTrackSizingFunction) -> MinTrackSizingFunction {
+    match e {
+        .Length(v) => MinTrackSizingFunction.length(v)
+        .Percent(v) => MinTrackSizingFunction.percent(v)
+        .Auto => MinTrackSizingFunction.auto()
+        .MinContent => MinTrackSizingFunction.min_content()
+        .MaxContent => MinTrackSizingFunction.max_content()
+        .Calc(h) => MinTrackSizingFunction.calc(h)
+    }
+}
+
+/// Maximum track sizing function.
+@derive(Copy, Eq)
+pub struct MaxTrackSizingFunction {
+    pub raw: CompactLength
+}
+
+pub const MAX_TRACK_ZERO: MaxTrackSizingFunction = MaxTrackSizingFunction { raw: COMPACT_ZERO }
+pub const MAX_TRACK_AUTO: MaxTrackSizingFunction = MaxTrackSizingFunction { raw: COMPACT_AUTO }
+pub const MAX_TRACK_MIN_CONTENT: MaxTrackSizingFunction = MaxTrackSizingFunction { raw: COMPACT_MIN_CONTENT }
+pub const MAX_TRACK_MAX_CONTENT: MaxTrackSizingFunction = MaxTrackSizingFunction { raw: COMPACT_MAX_CONTENT }
+
+/// Expanded representation of `MaxTrackSizingFunction`.
+@derive(Copy, Eq)
+pub enum ExpandedMaxTrackSizingFunction {
+    Length(f32)
+    Percent(f32)
+    Auto
+    MinContent
+    MaxContent
+    FitContentPx(f32)
+    FitContentPercent(f32)
+    FitContentCalc(CalcHandle)
+    Fr(f32)
+    Calc(CalcHandle)
+}
+
+pub fn MaxTrackSizingFunction.zero() -> MaxTrackSizingFunction { MAX_TRACK_ZERO }
+pub fn MaxTrackSizingFunction.auto() -> MaxTrackSizingFunction { MAX_TRACK_AUTO }
+pub fn MaxTrackSizingFunction.min_content() -> MaxTrackSizingFunction { MAX_TRACK_MIN_CONTENT }
+pub fn MaxTrackSizingFunction.max_content() -> MaxTrackSizingFunction { MAX_TRACK_MAX_CONTENT }
+pub fn MaxTrackSizingFunction.length(val: f32) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: CompactLength.length(val) } }
+pub fn MaxTrackSizingFunction.percent(val: f32) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: CompactLength.percent(val) } }
+pub fn MaxTrackSizingFunction.fit_content_px(limit: f32) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: CompactLength.fit_content_px(limit) } }
+pub fn MaxTrackSizingFunction.fit_content_percent(limit: f32) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: CompactLength.fit_content_percent(limit) } }
+pub fn MaxTrackSizingFunction.fit_content_calc(handle: CalcHandle) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: CompactLength.fit_content_calc(handle) } }
+pub fn MaxTrackSizingFunction.fit_content(lp: LengthPercentage) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: CompactLength.fit_content(lp) } }
+pub fn MaxTrackSizingFunction.fr(val: f32) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: CompactLength.fr(val) } }
+pub fn MaxTrackSizingFunction.calc(handle: CalcHandle) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: CompactLength.calc(handle) } }
+pub fn MaxTrackSizingFunction.from_raw(val: CompactLength) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: val } }
+pub fn MaxTrackSizingFunction.into_raw(m: MaxTrackSizingFunction) -> CompactLength { m.raw }
+pub fn MaxTrackSizingFunction.from_lp(lp: LengthPercentage) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: lp.raw } }
+pub fn MaxTrackSizingFunction.from_lpa(lpa: LengthPercentageAuto) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: lpa.raw } }
+pub fn MaxTrackSizingFunction.from_min(min_fn: MinTrackSizingFunction) -> MaxTrackSizingFunction { MaxTrackSizingFunction { raw: min_fn.raw } }
+
+pub fn MaxTrackSizingFunction.from_dimension(d: Dimension) -> MaxTrackSizingFunction {
+    let t = d.raw.tag()
+    if t == COMPACT_FIT_CONTENT_KEYWORD_TAG || t == COMPACT_STRETCH_TAG || t == COMPACT_CONTENT_TAG {
+        MAX_TRACK_AUTO
+    } else {
+        MaxTrackSizingFunction { raw: d.raw }
+    }
+}
+
+pub fn MaxTrackSizingFunction.is_intrinsic(m: MaxTrackSizingFunction) -> bool { m.raw.is_intrinsic() }
+pub fn MaxTrackSizingFunction.is_max_content_alike(m: MaxTrackSizingFunction) -> bool { m.raw.is_max_content_alike() }
+pub fn MaxTrackSizingFunction.is_fr(m: MaxTrackSizingFunction) -> bool { m.raw.is_fr() }
+pub fn MaxTrackSizingFunction.is_auto(m: MaxTrackSizingFunction) -> bool { m.raw.is_auto() }
+pub fn MaxTrackSizingFunction.is_min_content(m: MaxTrackSizingFunction) -> bool { m.raw.is_min_content() }
+pub fn MaxTrackSizingFunction.is_max_content(m: MaxTrackSizingFunction) -> bool { m.raw.is_max_content() }
+pub fn MaxTrackSizingFunction.is_fit_content(m: MaxTrackSizingFunction) -> bool { m.raw.is_fit_content() }
+pub fn MaxTrackSizingFunction.is_max_or_fit_content(m: MaxTrackSizingFunction) -> bool { m.raw.is_max_or_fit_content() }
+pub fn MaxTrackSizingFunction.uses_percentage(m: MaxTrackSizingFunction) -> bool { m.raw.uses_percentage() }
+
+pub fn MaxTrackSizingFunction.has_definite_value(m: MaxTrackSizingFunction, parent_size: Option<f32>) -> bool {
+    let t = m.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        true
+    } else if t == COMPACT_PERCENT_TAG || m.raw.is_plain_calc() {
+        parent_size.is_some()
+    } else {
+        false
+    }
+}
+
+pub fn MaxTrackSizingFunction.definite_value(m: MaxTrackSizingFunction, parent_size: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    let t = m.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        .Some(m.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        match parent_size {
+            .Some(size) => .Some(m.raw.value() * size)
+            .None => .None
+        }
+    } else if m.raw.is_plain_calc() {
+        match parent_size {
+            .Some(size) => .Some(calc(m.raw.calc_value(), size))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn MaxTrackSizingFunction.fit_content_limit(m: MaxTrackSizingFunction, parent_size: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    let t = m.raw.tag()
+    if t == COMPACT_FIT_CONTENT_PX_TAG {
+        .Some(m.raw.value())
+    } else if t == COMPACT_FIT_CONTENT_PERCENT_TAG {
+        match parent_size {
+            .Some(size) => .Some(m.raw.value() * size)
+            .None => .None
+        }
+    } else if m.raw.is_fit_content_calc() {
+        match parent_size {
+            .Some(size) => .Some(calc(m.raw.calc_value(), size))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn MaxTrackSizingFunction.definite_limit(m: MaxTrackSizingFunction, parent_size: Option<f32>, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    let t = m.raw.tag()
+    if t == COMPACT_FIT_CONTENT_PX_TAG {
+        .Some(m.raw.value())
+    } else if t == COMPACT_FIT_CONTENT_PERCENT_TAG {
+        match parent_size {
+            .Some(size) => .Some(m.raw.value() * size)
+            .None => .None
+        }
+    } else if m.raw.is_fit_content_calc() {
+        match parent_size {
+            .Some(size) => .Some(calc(m.raw.calc_value(), size))
+            .None => .None
+        }
+    } else {
+        m.definite_value(parent_size, calc)
+    }
+}
+
+pub fn MaxTrackSizingFunction.resolved_percentage_size(m: MaxTrackSizingFunction, parent_size: f32, calc: (CalcHandle, f32) -> f32) -> Option<f32> {
+    m.raw.resolved_percentage_size(parent_size, calc)
+}
+
+pub fn MaxTrackSizingFunction.expand(m: MaxTrackSizingFunction) -> ExpandedMaxTrackSizingFunction {
+    let t = m.raw.tag()
+    if t == COMPACT_LENGTH_TAG {
+        .Length(m.raw.value())
+    } else if t == COMPACT_PERCENT_TAG {
+        .Percent(m.raw.value())
+    } else if t == COMPACT_AUTO_TAG {
+        .Auto
+    } else if t == COMPACT_MIN_CONTENT_TAG {
+        .MinContent
+    } else if t == COMPACT_MAX_CONTENT_TAG {
+        .MaxContent
+    } else if t == COMPACT_FIT_CONTENT_PX_TAG {
+        .FitContentPx(m.raw.value())
+    } else if t == COMPACT_FIT_CONTENT_PERCENT_TAG {
+        .FitContentPercent(m.raw.value())
+    } else if t == COMPACT_FR_TAG {
+        .Fr(m.raw.value())
+    } else if m.raw.is_fit_content_calc() {
+        .FitContentCalc(m.raw.calc_value())
+    } else {
+        assert m.raw.is_plain_calc()
+        .Calc(m.raw.calc_value())
+    }
+}
+
+pub fn MaxTrackSizingFunction.from_expanded(e: ExpandedMaxTrackSizingFunction) -> MaxTrackSizingFunction {
+    match e {
+        .Length(v) => MaxTrackSizingFunction.length(v)
+        .Percent(v) => MaxTrackSizingFunction.percent(v)
+        .Auto => MaxTrackSizingFunction.auto()
+        .MinContent => MaxTrackSizingFunction.min_content()
+        .MaxContent => MaxTrackSizingFunction.max_content()
+        .FitContentPx(v) => MaxTrackSizingFunction.fit_content_px(v)
+        .FitContentPercent(v) => MaxTrackSizingFunction.fit_content_percent(v)
+        .FitContentCalc(h) => MaxTrackSizingFunction.fit_content_calc(h)
+        .Fr(v) => MaxTrackSizingFunction.fr(v)
+        .Calc(h) => MaxTrackSizingFunction.calc(h)
+    }
+}
+
+/// The sizing function for a grid track (pair of min and max sizing functions).
+@derive(Copy, Eq)
+pub struct TrackSizingFunction {
+    pub min: MinTrackSizingFunction
+    pub max: MaxTrackSizingFunction
+}
+
+pub const TRACK_AUTO: TrackSizingFunction = TrackSizingFunction { min: MIN_TRACK_AUTO, max: MAX_TRACK_AUTO }
+pub const TRACK_ZERO: TrackSizingFunction = TrackSizingFunction { min: MIN_TRACK_ZERO, max: MAX_TRACK_ZERO }
+pub const TRACK_MIN_CONTENT: TrackSizingFunction = TrackSizingFunction { min: MIN_TRACK_MIN_CONTENT, max: MAX_TRACK_MIN_CONTENT }
+pub const TRACK_MAX_CONTENT: TrackSizingFunction = TrackSizingFunction { min: MIN_TRACK_MAX_CONTENT, max: MAX_TRACK_MAX_CONTENT }
+
+pub fn TrackSizingFunction.auto() -> TrackSizingFunction { TRACK_AUTO }
+pub fn TrackSizingFunction.zero() -> TrackSizingFunction { TRACK_ZERO }
+pub fn TrackSizingFunction.min_content() -> TrackSizingFunction { TRACK_MIN_CONTENT }
+pub fn TrackSizingFunction.max_content() -> TrackSizingFunction { TRACK_MAX_CONTENT }
+
+pub fn TrackSizingFunction.minmax(min: MinTrackSizingFunction, max: MaxTrackSizingFunction) -> TrackSizingFunction {
+    TrackSizingFunction { min, max }
+}
+
+pub fn TrackSizingFunction.length(val: f32) -> TrackSizingFunction {
+    TrackSizingFunction { min: MinTrackSizingFunction.length(val), max: MaxTrackSizingFunction.length(val) }
+}
+
+pub fn TrackSizingFunction.percent(val: f32) -> TrackSizingFunction {
+    TrackSizingFunction { min: MinTrackSizingFunction.percent(val), max: MaxTrackSizingFunction.percent(val) }
+}
+
+pub fn TrackSizingFunction.fr(val: f32) -> TrackSizingFunction {
+    TrackSizingFunction { min: MIN_TRACK_AUTO, max: MaxTrackSizingFunction.fr(val) }
+}
+
+pub fn TrackSizingFunction.flex(val: f32) -> TrackSizingFunction {
+    TrackSizingFunction { min: MIN_TRACK_ZERO, max: MaxTrackSizingFunction.fr(val) }
+}
+
+pub fn TrackSizingFunction.fit_content(argument: LengthPercentage) -> TrackSizingFunction {
+    TrackSizingFunction { min: MIN_TRACK_AUTO, max: MaxTrackSizingFunction.fit_content(argument) }
+}
+
+pub fn TrackSizingFunction.from_lp(lp: LengthPercentage) -> TrackSizingFunction {
+    TrackSizingFunction { min: MinTrackSizingFunction.from_lp(lp), max: MaxTrackSizingFunction.from_lp(lp) }
+}
+
+pub fn TrackSizingFunction.from_lpa(lpa: LengthPercentageAuto) -> TrackSizingFunction {
+    TrackSizingFunction { min: MinTrackSizingFunction.from_lpa(lpa), max: MaxTrackSizingFunction.from_lpa(lpa) }
+}
+
+pub fn TrackSizingFunction.from_dimension(d: Dimension) -> TrackSizingFunction {
+    TrackSizingFunction { min: MinTrackSizingFunction.from_dimension(d), max: MaxTrackSizingFunction.from_dimension(d) }
+}
+
+pub fn TrackSizingFunction.from_max(max_fn: MaxTrackSizingFunction) -> TrackSizingFunction {
+    TrackSizingFunction { min: MinTrackSizingFunction.from_max(max_fn), max: max_fn }
+}
+
+pub fn TrackSizingFunction.min_sizing_function(t: TrackSizingFunction) -> MinTrackSizingFunction { t.min }
+pub fn TrackSizingFunction.max_sizing_function(t: TrackSizingFunction) -> MaxTrackSizingFunction { t.max }
+
+/// Determine whether at least one of the components (`min` and `max`) is a fixed sizing function.
+pub fn TrackSizingFunction.has_fixed_component(t: TrackSizingFunction) -> bool {
+    t.min.raw.is_length_percentage_or_calc() || t.max.raw.is_length_percentage_or_calc()
+}
+
+// ---------------------------------------------------------------------------
+// Repetition, Template Components, Areas, Named Lines
+// ---------------------------------------------------------------------------
+
+/// Repetition count for `repeat(...)` in `grid-template-*`.
+@derive(Copy, Eq)
+pub enum RepetitionCount {
+    AutoFill
+    AutoFit
+    Count(u16)
+}
+
+pub fn RepetitionCount.from_u16(n: u16) -> RepetitionCount { .Count(n) }
+
+pub fn RepetitionCount.from_str(s: str) -> Option<RepetitionCount> {
+    if s == "auto-fit" {
+        .Some(.AutoFit)
+    } else if s == "auto-fill" {
+        .Some(.AutoFill)
+    } else {
+        .None
+    }
+}
+
+/// A typed representation of a `repeat(...)` clause in a `grid-template-*` property.
+@derive(Eq)
+pub struct GridTemplateRepetition {
+    pub count: RepetitionCount
+    pub tracks: Vec<TrackSizingFunction>
+    pub line_names: Vec<Vec<str>>
+}
+
+// Note: `GridTemplateRepetition` is Taffy v0.17.0's repetition struct.
+
+/// Returns the number of repeated tracks, saturating at `u16.MAX`.
+pub fn GridTemplateRepetition.track_count(r: GridTemplateRepetition) -> u16 {
+    let n = r.tracks.len()
+    let max_u16: u64 = std.u16.MAX.to_u64()
+    if n > max_u16 { std.u16.MAX } else { n.to_u16() }
+}
+
+/// An element in a `grid-template-columns` or `grid-template-rows` definition.
+@derive(Eq)
+pub enum GridTemplateComponent {
+    Single(TrackSizingFunction)
+    Repeat(GridTemplateRepetition)
+}
+
+/// Whether the component is an auto-repeated fragment (`auto-fit` or `auto-fill`).
+pub fn GridTemplateComponent.is_auto_repetition(c: GridTemplateComponent) -> bool {
+    match c {
+        .Single(_) => false
+        .Repeat(rep) => rep.count is .AutoFit | .AutoFill
+    }
+}
+
+pub fn GridTemplateComponent.single(t: TrackSizingFunction) -> GridTemplateComponent { .Single(t) }
+pub fn GridTemplateComponent.auto() -> GridTemplateComponent { .Single(TRACK_AUTO) }
+pub fn GridTemplateComponent.zero() -> GridTemplateComponent { .Single(TRACK_ZERO) }
+pub fn GridTemplateComponent.min_content() -> GridTemplateComponent { .Single(TRACK_MIN_CONTENT) }
+pub fn GridTemplateComponent.max_content() -> GridTemplateComponent { .Single(TRACK_MAX_CONTENT) }
+pub fn GridTemplateComponent.length(val: f32) -> GridTemplateComponent { .Single(TrackSizingFunction.length(val)) }
+pub fn GridTemplateComponent.percent(val: f32) -> GridTemplateComponent { .Single(TrackSizingFunction.percent(val)) }
+pub fn GridTemplateComponent.fr(val: f32) -> GridTemplateComponent { .Single(TrackSizingFunction.fr(val)) }
+pub fn GridTemplateComponent.flex(val: f32) -> GridTemplateComponent { .Single(TrackSizingFunction.flex(val)) }
+pub fn GridTemplateComponent.fit_content(lp: LengthPercentage) -> GridTemplateComponent { .Single(TrackSizingFunction.fit_content(lp)) }
+pub fn GridTemplateComponent.minmax(min: MinTrackSizingFunction, max: MaxTrackSizingFunction) -> GridTemplateComponent {
+    .Single(TrackSizingFunction.minmax(min, max))
+}
+
+/// Defines a single named grid area.
+@derive(Eq)
+pub struct GridTemplateArea {
+    pub name: str
+    pub row_start: u16
+    pub row_end: u16
+    pub column_start: u16
+    pub column_end: u16
+}
+
+/// Defines the `grid-template-areas` value: named areas plus explicit template dimensions.
+@derive(Eq)
+pub struct GridTemplateAreas {
+    pub areas: Vec<GridTemplateArea>
+    pub row_count: u16
+    pub column_count: u16
+}
+
+pub fn GridTemplateAreas.empty() -> GridTemplateAreas {
+    GridTemplateAreas { areas: [], row_count: 0, column_count: 0 }
+}
+
+/// Defines a named grid line.
+@derive(Eq)
+pub struct NamedGridLine {
+    pub name: str
+    pub index: u16
+}
+
+/// Axis as `Row` or `Column` (used by grid template areas).
+@derive(Copy, Eq)
+pub enum GridAreaAxis {
+    Row
+    Column
+}
+
+/// Logical end (`Start` or `End`) of a grid area.
+@derive(Copy, Eq)
+pub enum GridAreaEnd {
+    Start
+    End
+}
+
+/// Parsed `grid-template-*` tracks alongside positional line names.
+@derive(Eq)
+pub struct GridTemplateTracks {
+    pub tracks: Vec<GridTemplateComponent>
+    pub line_names: Vec<Vec<str>>
+}
+
+pub fn GridTemplateTracks.empty() -> GridTemplateTracks {
+    GridTemplateTracks { tracks: [], line_names: [] }
+}
+
+/// Parsed `grid-auto-*` tracks.
+@derive(Eq)
+pub struct GridAutoTracks {
+    pub tracks: Vec<TrackSizingFunction>
+}
+
+pub fn GridAutoTracks.empty() -> GridAutoTracks {
+    GridAutoTracks { tracks: [] }
+}

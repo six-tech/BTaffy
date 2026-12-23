@@ -1,0 +1,355 @@
+namespace taffy
+
+/// Whether test Ahem text is horizontal or vertical (exact port of `taffy_test_helpers::WritingMode`).
+@derive(Copy, Eq, Show)
+pub enum TestWritingMode {
+    Horizontal
+    Vertical
+}
+
+pub fn TestWritingMode.default() -> TestWritingMode {
+    .Horizontal
+}
+
+/// Parse CSS `writing-mode` attribute value (matches `WritingMode::from_str` in Taffy's `tests/common`).
+pub fn TestWritingMode.parse(s: str) -> TestWritingMode fails { std.Malformed } {
+    if s.contains("vertical") {
+        .Vertical
+    } else if s.contains("horizontal") {
+        .Horizontal
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+/// Self-contained available space enum mirroring Taffy's `AvailableSpace` for Wave 1 independence.
+@derive(Copy, Eq, Show)
+pub enum TestAvailableSpace {
+    Definite(f32)
+    MinContent
+    MaxContent
+}
+
+/// Self-contained 2D size for test measurement results.
+@derive(Copy, Eq, Show)
+pub struct TestSize {
+    pub width: f32
+    pub height: f32
+}
+
+pub const TEST_SIZE_ZERO: TestSize = TestSize { width: 0.0, height: 0.0 }
+
+/// Self-contained known dimensions input for test measurement.
+@derive(Copy, Eq, Show)
+pub struct TestKnownDimensions {
+    pub width: Option<f32>
+    pub height: Option<f32>
+}
+
+/// Self-contained available space pair for test measurement.
+@derive(Copy, Eq, Show)
+pub struct TestAvailableSize {
+    pub width: TestAvailableSpace
+    pub height: TestAvailableSpace
+}
+
+/// Measure data for nodes that compute intrinsic height from an aspect ratio.
+@derive(Copy, Eq, Show)
+pub struct AspectRatioMeasureData {
+    pub width: f32
+    pub height_ratio: f32
+}
+
+pub fn AspectRatioMeasureData.measure(data: AspectRatioMeasureData, known: TestKnownDimensions) -> TestSize {
+    let width: f32 = known.width ?? data.width
+    let height: f32 = known.height ?? (width * data.height_ratio)
+    TestSize { width, height }
+}
+
+/// Measure data for nodes containing text rendered with the 10x10px Ahem testing font.
+pub struct AhemTextMeasureData {
+    pub text_content: str
+    pub writing_mode: TestWritingMode
+}
+
+/// Exact port of `AhemTextMeasureData::measure` from Taffy v0.17.0 `tests/common/src/lib.rs`.
+pub fn AhemTextMeasureData.measure(
+    data: AhemTextMeasureData,
+    known: TestKnownDimensions,
+    available: TestAvailableSize,
+) -> TestSize {
+    let h_width: f32 = 10.0
+    let h_height: f32 = 10.0
+
+    // Split text_content on U+200B (ZERO WIDTH SPACE, UTF-8 bytes E2 80 8B),
+    // recording each segment's UTF-8 byte length (identical to Rust `str::split('\u{200B}')` + `str::len()`).
+    let line_lens: Vec<u64> = split_zwsp_byte_lens(data.text_content)
+    if line_lens.is_empty() {
+        return TEST_SIZE_ZERO
+    }
+
+    let min_line_length: u64 = 0
+    let max_line_length: u64 = 0
+    for n in line_lens {
+        if n > min_line_length {
+            min_line_length = n
+        }
+        max_line_length += n
+    }
+
+    let known_inline: Option<f32> = match data.writing_mode {
+        .Horizontal => known.width
+        .Vertical => known.height
+    }
+    let known_block: Option<f32> = match data.writing_mode {
+        .Horizontal => known.height
+        .Vertical => known.width
+    }
+    let avail_inline: TestAvailableSpace = match data.writing_mode {
+        .Horizontal => available.width
+        .Vertical => available.height
+    }
+
+    let min_inline_px: f32 = min_line_length.to_f32() * h_width
+    let max_inline_px: f32 = max_line_length.to_f32() * h_width
+
+    let raw_inline: f32 = match known_inline {
+        .Some(v) => v
+        .None => match avail_inline {
+            .MinContent => min_inline_px
+            .MaxContent => max_inline_px
+            .Definite(avail_px) => std.f32.min(avail_px, max_inline_px)
+        }
+    }
+    let inline_size: f32 = std.f32.max(raw_inline, min_inline_px)
+
+    let block_size: f32 = match known_block {
+        .Some(v) => v
+        .None => {
+            let inline_line_length: u64 = std.f32.floor(inline_size / h_width).to_u64()
+            let line_count: u64 = 1
+            let current_line_length: u64 = 0
+            for seg_len in line_lens {
+                if current_line_length + seg_len > inline_line_length {
+                    if current_line_length > 0 {
+                        line_count += 1
+                    }
+                    current_line_length = seg_len
+                } else {
+                    current_line_length += seg_len
+                }
+            }
+            line_count.to_f32() * h_height
+        }
+    }
+
+    match data.writing_mode {
+        .Horizontal => TestSize { width: inline_size, height: block_size }
+        .Vertical => TestSize { width: block_size, height: inline_size }
+    }
+}
+
+/// The measurement data variant stored on a `TestNodeContext`.
+pub enum TestMeasureData {
+    Zero
+    Fixed(TestSize)
+    AspectRatio(AspectRatioMeasureData)
+    AhemText(AhemTextMeasureData)
+}
+
+/// Shared node context for Taffy tests (exact port of `taffy_test_helpers::TestNodeContext`).
+pub struct TestNodeContext {
+    pub count: u64
+    pub measure_data: TestMeasureData
+}
+
+pub fn TestNodeContext.new(move measure_data: TestMeasureData) -> TestNodeContext {
+    TestNodeContext { count: 0, measure_data: move measure_data }
+}
+
+pub fn TestNodeContext.zero() -> TestNodeContext {
+    TestNodeContext.new(.Zero)
+}
+
+pub fn TestNodeContext.fixed(width: f32, height: f32) -> TestNodeContext {
+    TestNodeContext.new(.Fixed(TestSize { width, height }))
+}
+
+pub fn TestNodeContext.aspect_ratio(width: f32, height_ratio: f32) -> TestNodeContext {
+    TestNodeContext.new(.AspectRatio(AspectRatioMeasureData { width, height_ratio }))
+}
+
+pub fn TestNodeContext.ahem_text(move text_content: str, writing_mode: TestWritingMode) -> TestNodeContext {
+    TestNodeContext.new(.AhemText(AhemTextMeasureData { text_content: move text_content, writing_mode }))
+}
+
+/// Returns `true` if this context holds horizontal Ahem text (used to compute Ahem baselines).
+pub fn TestNodeContext.is_horizontal_ahem_text(ctx: TestNodeContext) -> bool {
+    match ctx.measure_data {
+        .AhemText(data) => data.writing_mode is .Horizontal
+        _ => false
+    }
+}
+
+/// Computes the measured size for a `TestNodeContext` (exact logic of `test_measure_function`'s
+/// measure closure in `tests/common/src/lib.rs`, including short-circuiting before incrementing
+/// `count` when both known dimensions are already `Some`).
+pub fn TestNodeContext.measure(
+    mut ctx: TestNodeContext,
+    known: TestKnownDimensions,
+    available: TestAvailableSize,
+) -> TestSize {
+    match (known.width, known.height) {
+        (.Some(w), .Some(h)) => return TestSize { width: w, height: h }
+        _ => ()
+    }
+
+    ctx.count += 1
+
+    let computed: TestSize = match ctx.measure_data {
+        .Zero => TEST_SIZE_ZERO
+        .Fixed(sz) => sz
+        .AspectRatio(data) => data.measure(known)
+        .AhemText(data) => data.measure(known, available)
+    }
+
+    TestSize {
+        width: known.width ?? computed.width
+        height: known.height ?? computed.height
+    }
+}
+
+/// Computes Ahem font (10px, line-height 1: ascent 8px, descent 2px) first/last baselines
+/// for horizontal text nodes, matching `test_measure_function` in `tests/common/src/lib.rs`.
+pub fn compute_ahem_baselines(
+    output_height: f32,
+    padding_top: f32,
+    padding_bottom: f32,
+    border_top: f32,
+    border_bottom: f32,
+) -> (f32, f32) {
+    let first: f32 = padding_top + border_top + 8.0
+    let last: f32 = output_height - padding_bottom - border_bottom - 2.0
+    (first, std.f32.max(last, first))
+}
+
+// ============================================================================
+// Resolved grid track list parsing & comparison (from Taffy v0.17.0 `tests/xml.rs`)
+// ============================================================================
+
+/// A single token of a resolved CSS Grid track list string
+/// (see <https://www.w3.org/TR/css-grid-1/#resolved-track-list>).
+@derive(Eq, Show)
+pub enum TrackListToken {
+    /// A bracketed line name group, e.g. `[foo bar]`.
+    Names(Vec<str>)
+    /// A used track size in pixels, e.g. `10.5px`.
+    Size(f32)
+}
+
+/// Parse a resolved track list string (e.g. `[foo] 10px 20.5px [bar baz]` or `none`) into tokens.
+pub fn parse_track_list(input: str) -> Vec<TrackListToken> fails { std.Malformed } {
+    let trimmed: view str = input.trim_view()
+    if trimmed == "none" || trimmed.is_empty() {
+        return []
+    }
+
+    let tokens: Vec<TrackListToken> = []
+    let pos: u64 = 0
+    let len: u64 = trimmed.len()
+
+    while pos < len {
+        // Trim leading whitespace
+        while pos < len && is_ascii_ws(trimmed.byte(pos)) {
+            pos += 1
+        }
+        if pos >= len {
+            break
+        }
+
+        if trimmed.byte(pos) == '[' {
+            let start: u64 = pos + 1
+            let end: u64 = start
+            while end < len && trimmed.byte(end) != ']' {
+                end += 1
+            }
+            if end >= len {
+                fail std.Malformed { at: start }
+            }
+            let inner: view str = trimmed[start..end]
+            let names: Vec<str> = std.text.split_whitespace(inner)
+            tokens.push(.Names(move names))
+            pos = end + 1
+        } else {
+            let start: u64 = pos
+            let end: u64 = start
+            while end < len && trimmed.byte(end) != ' ' {
+                end += 1
+            }
+            let tok: view str = trimmed[start..end]
+            if !tok.ends_with("px") {
+                fail std.Malformed { at: start }
+            }
+            let num_slice: view str = tok[..(tok.len() - 2)]
+            let sz: f32 = std.num.parse_f32(num_slice)?
+            tokens.push(.Size(sz))
+            pos = end
+        }
+    }
+
+    tokens
+}
+
+/// Compare two resolved track list strings, comparing line names exactly and track sizes
+/// with Taffy's `< 0.1` pixel tolerance.
+pub fn track_lists_match(expected: str, actual: str) -> bool fails { std.Malformed } {
+    let exp_tokens = parse_track_list(expected)?
+    let act_tokens = parse_track_list(actual)?
+    if exp_tokens.len() != act_tokens.len() {
+        return false
+    }
+    for i in 0..exp_tokens.len() {
+        let eq: bool = match (exp_tokens[i], act_tokens[i]) {
+            (.Size(e), .Size(a)) => std.f32.abs(e - a) < 0.1
+            (.Names(e), .Names(a)) => e == a
+            _ => false
+        }
+        if !eq {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Private helpers
+// ============================================================================
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Split `s` on UTF-8 U+200B (0xE2 0x80 0x8B) and return each segment's UTF-8 byte length.
+/// Always produces at least 1 segment (for `""`, returns `[0]`), matching Rust `str::split`.
+priv fn split_zwsp_byte_lens(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let len: u64 = s.len()
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+
+    while pos < len {
+        if pos + 2 < len
+            && s.byte(pos) == 0xE2
+            && s.byte(pos + 1) == 0x80
+            && s.byte(pos + 2) == 0x8B
+        {
+            out.push(pos - seg_start)
+            pos += 3
+            seg_start = pos
+        } else {
+            pos += 1
+        }
+    }
+    out.push(len - seg_start)
+    out
+}
