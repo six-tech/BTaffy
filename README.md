@@ -4,12 +4,14 @@ A complete, 100% pure-Blood port of [Taffy v0.17.0](https://github.com/DioxusLab
 
 ## Supported CSS Layout Engines & Features
 
-- **CSS Flexbox** (`src/compute_flexbox.blood`): full Flexbox Level 1 + Level 2 `flex-wrap: balance` / `balance-reverse` (divide-and-conquer DP), `flex-line-count`, RTL, baselines, safe/unsafe alignment, and scrollable overflow.
-- **CSS Grid** (`src/compute_grid.blood`, `src/grid_*.blood`): explicit/implicit tracks, `repeat(N | auto-fill | auto-fit, ...)`, named lines & `grid-template-areas`, dense/sparse auto-placement, intrinsic & flexible track sizing, baseline alignment, RTL, and `DetailedGridInfo` resolved track lists.
-- **CSS Grid Lanes / Masonry** (`src/compute_grid_lanes.blood`): shortest-track placement, `fit-tolerance` tie-breaking, dense packing, virtual span-group track sizing, intrinsic auto-repeat, RTL, and `DetailedGridLanesInfo`.
-- **CSS Block & Float** (`src/compute_block.blood`, `src/compute_float.blood`): block formatting contexts, vertical margin collapsing, `display: flow-root`, `float: left | right`, `clear: left | right | both`, and CSS `contain` (`size`, `inline-size`, `layout`, `style`, `paint`, `content`).
-- **Out-of-Flow Positioning** (`src/compute_oof.blood`): `position: absolute | fixed | relative | static | sticky`, containing-block hoisting across ancestors, static-position alignment, and grid/grid-lanes absolute area resolution.
-- **Sizing, `calc()`, Caching & Rounding**: `CompactLength` with `CalcPool` (`calc()`, `min()`, `max()`, `clamp()`, `fit-content()`), 9-entry clock `LayoutCache` with cache-mode eviction tracking, cumulative viewport `round_layout`, scrollable overflow calculation, and CSS attribute parsing (`src/style_parse.blood`).
+| Engine / Feature | Module(s) | Capabilities |
+|---|---|---|
+| **CSS Flexbox** | `src/compute_flexbox.blood` | Full Flexbox Level 1 + Level 2 `flex-wrap: balance` / `balance-reverse` (divide-and-conquer DP), `flex-line-count`, RTL, baselines, safe/unsafe alignment, and scrollable overflow. |
+| **CSS Grid** | `src/compute_grid.blood`, `src/grid_*.blood` | Explicit/implicit tracks, `repeat(N \| auto-fill \| auto-fit, ...)`, named lines & `grid-template-areas`, dense/sparse auto-placement, intrinsic & flexible track sizing, baseline alignment, RTL, and `DetailedGridInfo` resolved track lists. |
+| **CSS Grid Lanes / Masonry** | `src/compute_grid_lanes.blood` | Shortest-track placement, `fit-tolerance` tie-breaking, dense packing, virtual span-group track sizing, intrinsic auto-repeat, RTL, and `DetailedGridLanesInfo`. |
+| **CSS Block & Float** | `src/compute_block.blood`, `src/compute_float.blood` | Block formatting contexts, vertical margin collapsing, `display: flow-root`, `float: left \| right`, `clear: left \| right \| both`, and CSS `contain` (`size`, `inline-size`, `layout`, `style`, `paint`, `content`). |
+| **Out-of-Flow Positioning** | `src/compute_oof.blood` | `position: absolute \| fixed \| relative \| static \| sticky`, containing-block hoisting across ancestors, static-position alignment, and grid/grid-lanes absolute area resolution. |
+| **Sizing, `calc()`, Caching & Rounding** | `src/style_compact.blood`, `src/cache.blood`, `src/round.blood`, `src/style_parse.blood` | `CompactLength` with `CalcPool` (`calc()`, `min()`, `max()`, `clamp()`, `fit-content()`), 9-entry clock `LayoutCache` with cache-mode eviction tracking, cumulative viewport `round_layout`, scrollable overflow calculation, and CSS attribute parsing. |
 
 ## Quickstart (`namespace btaffy`)
 
