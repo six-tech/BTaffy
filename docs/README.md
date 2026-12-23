@@ -45,5 +45,5 @@ order: 20            # ascending across the library; steps of 10
 ## Deployment
 
 `.github/workflows/docs.yml` builds this directory on every pull request and deploys to GitHub Pages
-on a push to `master`. Pages must be set to **Source: GitHub Actions** once, in the
+on a push to `main`. Pages must be set to **Source: GitHub Actions** once, in the
 repository settings. `PUBLIC_SITE_BASE=/` builds for a site served from the root.

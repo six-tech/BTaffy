@@ -72,7 +72,7 @@ When running multiple `blood` invocations in parallel, pass `--db .blood/worker-
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push to `master`/`main` and every pull request across both **`ubuntu-24.04`** and **`macos-15`** using Blood `0.0.19`:
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request across both **`ubuntu-24.04`** and **`macos-15`** using Blood `0.0.19`:
 
 1. `blood check` and `blood lint`
 2. Dev-mode verification of unit, hand-written, and XML parser suites (`--all-reaching`)

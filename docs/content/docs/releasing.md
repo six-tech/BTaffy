@@ -45,7 +45,7 @@ Pushing a tag matching `v*.*.*` (or manually triggering `workflow_dispatch` with
 ## Checklist for cutting a release
 
 1. Confirm `package.blood` has the target `version: "X.Y.Z"`.
-2. Verify `master` CI is green on both `ubuntu-24.04` and `macos-15`.
+2. Verify `main` CI is green on both `ubuntu-24.04` and `macos-15`.
 3. Tag and push:
 
 ```sh
@@ -57,7 +57,7 @@ git push origin v0.17.0
 
 ## Documentation deployments
 
-`.github/workflows/docs.yml` builds `docs/` with `pnpm build` and runs `pnpm check:links` on every pull request touching `docs/` or the workflow, and deploys to GitHub Pages on pushes to `master`.
+`.github/workflows/docs.yml` builds `docs/` with `pnpm build` and runs `pnpm check:links` on every pull request touching `docs/` or the workflow, and deploys to GitHub Pages on pushes to `main`.
 
 ## Next
 

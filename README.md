@@ -1,6 +1,6 @@
 # BTaffy by Six
 
-[![CI](https://github.com/six-tech/Six.BTaffy/actions/workflows/ci.yml/badge.svg)](https://github.com/six-tech/Six.BTaffy/actions/workflows/ci.yml)
+[![CI](https://github.com/six-tech/BTaffy/actions/workflows/ci.yml/badge.svg)](https://github.com/six-tech/BTaffy/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-six--tech.github.io%2FBTaffy-141414)](https://six-tech.github.io/BTaffy/)
 
 A complete, 100% pure-Blood port of [Taffy v0.17.0](https://github.com/DioxusLabs/taffy/tree/v0.17.0) — CSS layout algorithms implemented with zero `unsafe`, zero host capabilities (`caps: []`), and full parity across Taffy's entire test suite. Read the [documentation](https://six-tech.github.io/BTaffy/) for guides, layout engine notes, and architecture details.
@@ -21,10 +21,10 @@ A complete, 100% pure-Blood port of [Taffy v0.17.0](https://github.com/DioxusLab
 Add `btaffy` via the Blood CLI (once tagged) or directly in your `package.blood`:
 
 ```sh
-blood pkg add github:six-tech/Six.BTaffy@v0.17.0
+blood pkg add github:six-tech/BTaffy@v0.17.0
 ```
 
-Or in `package.blood` (`Dep { name: "btaffy", source: .Path { path: "../BTaffy" } }` or `.Git { url: "https://github.com/six-tech/Six.BTaffy", tag: "v0.17.0" }`):
+Or in `package.blood` (`Dep { name: "btaffy", source: .Path { path: "../BTaffy" } }` or `.Git { url: "https://github.com/six-tech/BTaffy", tag: "v0.17.0" }`):
 
 ```blood
 namespace demo

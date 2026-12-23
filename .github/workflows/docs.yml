@@ -2,7 +2,7 @@ name: Docs
 
 # Builds the documentation site in docs/ and deploys it to GitHub Pages
 # (https://six-tech.github.io/BTaffy/). Pull requests only build and check links;
-# a push to master also deploys.
+# a push to main also deploys.
 #
 # One-time setup: Settings -> Pages -> Build and deployment -> Source: GitHub Actions.
 
@@ -12,7 +12,7 @@ on:
       - "docs/**"
       - ".github/workflows/docs.yml"
   push:
-    branches: [master]
+    branches: [main]
     paths:
       - "docs/**"
       - ".github/workflows/docs.yml"
