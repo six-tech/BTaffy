@@ -56,7 +56,7 @@ Supported `CalcOp` variants:
 - `Clamp { lo, val, hi }` (`max(lo, min(val, hi))`)
 - `Neg(u32)`
 
-```blood
+```rust
 let tree: btaffy.TaffyTree<()> = btaffy.TaffyTree.new()
 
 // Fast path: 50% - 12px

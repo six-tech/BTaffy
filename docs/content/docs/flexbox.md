@@ -30,7 +30,7 @@ Setting `flex_wrap` to `.Balance` or `.BalanceReverse` balances item widths (or 
 
 BTaffy also exports the balancing algorithm directly:
 
-```blood
+```rust
 pub fn flex_balanced_line_item_counts(
     item_sizes: [f32],
     line_limit: f32,
@@ -41,7 +41,7 @@ pub fn flex_balanced_line_item_counts(
 
 The solver uses divide-and-conquer dynamic programming with a suffix greedy bound (`balance_suffix_greedy_line_counts` and `balance_fill_row`), keeping balancing fast even for long item lists while respecting `flex_line_count` as the lower bound on line count.
 
-```blood
+```rust
 let tags = tree.new_with_children(
     btaffy.Style {
         display: .Flex

@@ -74,7 +74,7 @@ next:
 
 Create a `TaffyTree<Ctx>`, attach leaf and container nodes with `Style` structs, run `compute_layout`, and read back rounded or unrounded `Layout` values.
 
-```blood
+```rust
 let tree: btaffy.TaffyTree<()> = btaffy.TaffyTree.new()
 
 let sidebar = tree.new_leaf(btaffy.Style {
@@ -101,7 +101,7 @@ let main_layout = tree.layout(main)?
 
 Attach per-node context `Ctx` (for text runs, images, or widgets) and pass an inline measure closure to `compute_layout_with_measure`. The tree owns a `CalcPool` that evaluates `calc()`, `min()`, `max()`, `clamp()`, and `fit-content()` with zero raw pointers.
 
-```blood
+```rust
 let calc_w = tree.add_calc_linear(-24.0, 0.5)
 let card = tree.new_leaf_with_context(
     btaffy.Style {
@@ -130,7 +130,7 @@ tree.compute_layout_with_measure(root, btaffy.Size.max_content_avail()) {
 
 Define tracks using `GridTemplateComponent`, `repeat_auto_fill`, `minmax`, and `GridTemplateAreas`. After `compute_layout`, inspect `tree.detailed_layout_info(grid)` to read exact resolved track positions and serialized CSS track lists.
 
-```blood
+```rust
 let cols: Vec<btaffy.GridTemplateComponent> = [
     btaffy.GridTemplateComponent.length(200.0)
     btaffy.GridTemplateComponent.flex(1.0)
@@ -156,7 +156,7 @@ tree.compute_layout(grid, btaffy.Size.max_content_avail())?
 
 `src/style_parse.blood` parses CSS strings for every layout property, including `calc()`, `fit-content()`, `repeat()`, bracketed line names, and `grid-template-areas`, failing with `CssParseError` on invalid input.
 
-```blood
+```rust
 let pool = btaffy.CalcPool.new()
 let dim = btaffy.parse_dimension("calc(50% - 12px)", mut pool)?
 let wrap = btaffy.parse_flex_wrap("balance")?

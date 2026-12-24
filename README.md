@@ -26,7 +26,7 @@ blood pkg add github:six-tech/BTaffy@v0.17.0
 
 Or in `package.blood` (`Dep { name: "btaffy", source: .Path { path: "../BTaffy" } }` or `.Git { url: "https://github.com/six-tech/BTaffy", tag: "v0.17.0" }`):
 
-```blood
+```rust
 namespace demo
 
 pub fn example() -> btaffy.Layout fails { btaffy.TaffyError } {
@@ -60,7 +60,7 @@ pub fn example() -> btaffy.Layout fails { btaffy.TaffyError } {
 
 Use `TaffyTree<MyCtx>` with `compute_layout_with_measure` for text or custom leaf sizing, and `tree.calc_pool` (via `parse_dimension` / `CalcPool.push*`) for `calc()` expressions:
 
-```blood
+```rust
 tree.compute_layout_with_measure(root, btaffy.Size.max_content_avail()) {
     inputs, node_id, mut ctx, style, calc_pool =>
         btaffy.compute_leaf_layout(

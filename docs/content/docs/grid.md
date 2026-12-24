@@ -26,7 +26,7 @@ Build templates either through `style_parse.blood` (`parse_grid_template_tracks`
 - Track sizing helpers: `minmax(min, max)`, `flex_track(n)`, `TrackSizingFunction.fr(n)`, `TrackSizingFunction.fit_content(lp)`
 - Placement helpers: `grid_line(i)`, `grid_span(n)`, `line_grid_placement_from_index(i)`, `line_grid_placement_from_span(n)`, `GridPlacement.named_line(move name, idx)`, `GridPlacement.named_span(move name, count)`
 
-```blood
+```rust
 let cols: Vec<btaffy.GridTemplateComponent> = [
     btaffy.repeat_auto_fill([
         btaffy.minmax(
@@ -65,7 +65,7 @@ let grid = tree.new_with_children(
 
 Parse CSS grid template areas directly:
 
-```blood
+```rust
 let areas = btaffy.parse_grid_template_areas("\"header header\" \"nav main\" \"footer footer\"")?
 ```
 
@@ -88,7 +88,7 @@ When `compute_grid_layout` finishes, it stores `DetailedLayoutInfo.Grid(Box<Deta
 | `item_grid_area(item_index)` | Returns `Option<(Point<f32>, Size<f32>)>` for item `item_index`'s cell box |
 | `resolve_absolute_grid_area(...)` | Physical `Rect<f32>` for an out-of-flow box placed in the grid |
 
-```blood
+```rust
 match tree.detailed_layout_info(grid) {
     .Grid(info) => {
         let cols_css = info.grid_template_columns(1.0)

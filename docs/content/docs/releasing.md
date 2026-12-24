@@ -17,7 +17,7 @@ blood pkg add github:six-tech/BTaffy@vX.Y.Z
 
 Or add the Git dependency directly to `package.blood`:
 
-```blood
+```rust
 Dep {
     name: "btaffy"
     source: .Git { url: "https://github.com/six-tech/BTaffy", tag: "v0.17.0" }

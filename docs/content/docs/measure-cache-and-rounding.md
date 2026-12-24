@@ -13,7 +13,7 @@ Use `TaffyTree<Ctx>` to attach arbitrary `std.Storable` state (such as shaped te
 
 Call `compute_layout_with_measure` with an inline second-class closure (Blood closures are passed inline rather than stored in structs):
 
-```blood
+```rust
 tree.compute_layout_with_measure(root, btaffy.Size.max_content_avail()) {
     inputs, node_id, mut ctx, style, calc_pool =>
         btaffy.compute_leaf_layout(

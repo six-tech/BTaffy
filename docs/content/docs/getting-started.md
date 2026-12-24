@@ -17,7 +17,7 @@ blood pkg add github:six-tech/BTaffy@v0.17.0
 
 Or declare it in your `package.blood`:
 
-```blood
+```rust
 Dep {
     name: "btaffy"
     source: .Git { url: "https://github.com/six-tech/BTaffy", tag: "v0.17.0" }
@@ -26,7 +26,7 @@ Dep {
 
 For local multi-repo development, point at a sibling checkout:
 
-```blood
+```rust
 Dep {
     name: "btaffy"
     source: .Path { path: "../BTaffy" }
@@ -39,7 +39,7 @@ BTaffy declares `caps: []` in `package.blood`. It performs no filesystem, enviro
 
 `TaffyTree<Ctx: std.Storable>` owns every node, style, child list, layout cache, `CalcPool`, and optional per-node context. When you do not need custom leaf context, parameterize it with `()`.
 
-```blood
+```rust
 namespace demo
 
 pub fn two_column() -> (btaffy.Layout, btaffy.Layout) fails { btaffy.TaffyError } {

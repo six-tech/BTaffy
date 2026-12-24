@@ -34,7 +34,7 @@ Dense packing (`GridAutoFlow.RowDense` / `ColumnDense`) backfills items into bou
 
 Before placing items into final lanes, Grid Lanes groups items by span and builds virtual track sizing contributions so intrinsic tracks (`auto`, `min-content`, `max-content`, `fit-content(...)`) and intrinsic `auto-fill` / `auto-fit` repeat counts compute accurately even when items have not yet been assigned to a single lane.
 
-```blood
+```rust
 let cols: Vec<btaffy.GridTemplateComponent> = [
     btaffy.repeat_count(3, [btaffy.TrackSizingFunction.flex(1.0)])
 ]
