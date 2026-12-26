@@ -1125,7 +1125,7 @@ priv fn flex_item_known_dimension_definiteness(constants: FlexAlgoConstants, ite
 priv fn flex_item_definite_main_length(item: FlexItem, dir: FlexDirection) -> f32 {
     let pb_sum = item.padding.add(item.border).main_axis_sum(dir)
     f32_max(
-        f32_maybe_max(item.flex_basis, flex_main(item.min_size, dir)) + item.margin.main_axis_sum(dir),
+        f32_max(item.flex_basis, item.resolved_minimum_main_size) + item.margin.main_axis_sum(dir),
         pb_sum,
     )
 }

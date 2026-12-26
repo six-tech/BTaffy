@@ -254,7 +254,10 @@ pub fn compute_oof_layout<Ctx: std.Storable>(
     mut output: LayoutOutput,
     measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
 ) {
-    let .Some(area) = output.oof_positioning_area else { return }
+    let .Some(area) = output.oof_positioning_area else {
+        tree.clear_hoisted_children(node_id)
+        return
+    }
     if output.oof_candidates.is_empty() {
         tree.clear_hoisted_children(node_id)
         return

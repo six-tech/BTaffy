@@ -527,6 +527,11 @@ pub fn TaffyTree.add_hoisted_children<Ctx: std.Storable>(mut tree: TaffyTree<Ctx
     }
 }
 
+/// Whether `node` is a currently live (occupied, matching generation) node in the tree.
+pub fn TaffyTree.is_live_node<Ctx: std.Storable>(tree: TaffyTree<Ctx>, node: NodeId) -> bool {
+    check_node(tree, node).is_some()
+}
+
 /// Whether `node` is a box-generating out-of-flow (`position: absolute` or `fixed`) node.
 pub fn TaffyTree.is_out_of_flow<Ctx: std.Storable>(tree: TaffyTree<Ctx>, node: NodeId) -> bool {
     let s: view Style = tree.slots[node.slot_index().to_u64()].data.style

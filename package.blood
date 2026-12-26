@@ -2,7 +2,7 @@
 /// Rounding) to the Blood programming language.
 Package {
     name: "btaffy"
-    version: "0.17.0"
+    version: "0.17.1"
     caps: []
     test_caps: [.Fs, .Env, .Stdio]
     batches: [

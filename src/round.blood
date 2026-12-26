@@ -84,7 +84,9 @@ priv fn round_layout_inner<Ctx: std.Storable>(
     let hoisted_count = tree.hoisted_child_count(node_id)
     for index in 0..hoisted_count {
         let child = tree.get_hoisted_child_id(node_id, index)
-        round_layout_inner(mut tree, child, cum_x, cum_y)
+        if tree.is_live_node(child) && tree.is_out_of_flow(child) {
+            round_layout_inner(mut tree, child, cum_x, cum_y)
+        }
     }
 }
 

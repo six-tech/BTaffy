@@ -1,0 +1,269 @@
+namespace btaffy
+
+test "regression: flex_one_leaf_in_shrink_to_fit_row_preserves_auto_min_width" {
+    // Mirrors hugged input row with `flex: 1` (flex-grow: 1, flex-shrink: 1, flex-basis: 0),
+    // `overflow: Visible`, and a leaf whose natural/min-content width is 160.0.
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let input = tree.new_leaf(Style {
+        flex_grow: 1.0
+        flex_shrink: 1.0
+        flex_basis: Dimension.length(0.0)
+    })
+    let row = tree.new_with_children(Style { flex_direction: .Row }, [input])?
+    let col = tree.new_with_children(
+        Style { flex_direction: .Column, align_items: ALIGN_ITEMS_FLEX_START },
+        [row],
+    )?
+    let root = tree.new_with_children(
+        Style { flex_direction: .Column, size: Size.from_lengths(400.0, 300.0) },
+        [col],
+    )?
+    tree.disable_rounding()
+    tree.compute_layout_with_measure(
+        root,
+        Size { width: .Definite(400.0), height: .Definite(300.0) },
+    ) { inputs, _nid, mut _ctx, style, calc_pool =>
+        compute_leaf_layout(inputs, style, { h, b => calc_pool.eval(h, b) }) { known, avail =>
+            let max_w: f32 = match (known.width, avail.width) {
+                (.Some(kw), _) => kw
+                (.None, .Definite(w)) => f32_min(160.0, w)
+                _ => 160.0
+            }
+            Size { width: known.width ?? max_w, height: known.height ?? 16.0 }
+        }
+    }?
+
+    let row_lay = tree.layout(row)?
+    let inp_lay = tree.layout(input)?
+    assert row_lay.size.width == 160.0
+    assert inp_lay.size.width == 160.0
+}
+
+test "regression: card_holds_its_flex_one_body_with_auto_min_size" {
+    let verticals: [bool; 2] = [true, false]
+    let aligns: [AlignItems; 4] = [
+        ALIGN_ITEMS_FLEX_START,
+        ALIGN_ITEMS_CENTER,
+        ALIGN_ITEMS_FLEX_END,
+        ALIGN_ITEMS_STRETCH,
+    ]
+    for vi in 0u64..verticals.len() {
+        let vertical = verticals[vi]
+        for ai in 0u64..aligns.len() {
+            let align = aligns[ai]
+            if !vertical && align == ALIGN_ITEMS_STRETCH {
+                continue
+            }
+            let dir: FlexDirection = if vertical { .Column } else { .Row }
+            let outer_dir: FlexDirection = if vertical { .Row } else { .Column }
+            let item_size = if vertical {
+                Size { width: DIM_AUTO, height: Dimension.length(20.0) }
+            } else {
+                Size { width: Dimension.length(20.0), height: DIM_AUTO }
+            }
+            let card_size = if vertical {
+                Size { width: Dimension.length(280.0), height: DIM_AUTO }
+            } else {
+                Size { width: DIM_AUTO, height: Dimension.length(280.0) }
+            }
+            let gap = if vertical {
+                Size { width: LP_ZERO, height: LengthPercentage.length(4.0) }
+            } else {
+                Size { width: LengthPercentage.length(4.0), height: LP_ZERO }
+            }
+            let card_gap = if vertical {
+                Size { width: LP_ZERO, height: LengthPercentage.length(12.0) }
+            } else {
+                Size { width: LengthPercentage.length(12.0), height: LP_ZERO }
+            }
+
+            let tree: TaffyTree<()> = TaffyTree.new()
+            let header = tree.new_leaf(Style { size: item_size })
+            let body_kids: Vec<NodeId> = []
+            for _k in 0u32..5 {
+                body_kids.push(tree.new_leaf(Style { size: item_size }))
+            }
+            let body = tree.new_with_children(
+                Style {
+                    flex_direction: dir
+                    flex_grow: 1.0
+                    flex_shrink: 1.0
+                    flex_basis: Dimension.length(0.0)
+                    gap
+                },
+                body_kids.view_of(),
+            )?
+            let footer = tree.new_leaf(Style { size: item_size })
+            let card = tree.new_with_children(
+                Style {
+                    flex_direction: dir
+                    gap: card_gap
+                    padding: Rect {
+                        left: LengthPercentage.length(16.0)
+                        right: LengthPercentage.length(16.0)
+                        top: LengthPercentage.length(16.0)
+                        bottom: LengthPercentage.length(16.0)
+                    }
+                    size: card_size
+                },
+                [header, body, footer],
+            )?
+            let outer = tree.new_with_children(
+                Style { flex_direction: outer_dir, align_items: align },
+                [card],
+            )?
+            let root = tree.new_with_children(
+                Style { flex_direction: .Column, size: Size.from_lengths(800.0, 600.0) },
+                [outer],
+            )?
+            tree.disable_rounding()
+            tree.compute_layout(root, Size { width: .Definite(800.0), height: .Definite(600.0) })?
+
+            let cf = tree.layout(card)?
+            let bf = tree.layout(body)?
+            let ff = tree.layout(footer)?
+            let body_main = if vertical { bf.size.height } else { bf.size.width }
+            let card_main = if vertical { cf.size.height } else { cf.size.width }
+            let footer_start = if vertical { ff.location.y } else { ff.location.x }
+            assert body_main == 116.0
+            assert card_main == 212.0
+            assert footer_start == 176.0
+        }
+    }
+}
+
+test "regression: leaf_narrower_than_padding_clamps_avail_and_preserves_overflow_invariant" {
+    // Mirrors an Input with paddingHorizontal: 15 (30 total) inside a 10px container.
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let input = tree.new_leaf(Style {
+        padding: Rect {
+            left: LengthPercentage.length(15.0)
+            right: LengthPercentage.length(15.0)
+            top: LP_ZERO
+            bottom: LP_ZERO
+        }
+    })
+    let container = tree.new_with_children(
+        Style {
+            flex_direction: .Column
+            align_items: ALIGN_ITEMS_FLEX_START
+            size: Size { width: Dimension.length(10.0), height: DIM_AUTO }
+        },
+        [input],
+    )?
+    let root = tree.new_with_children(
+        Style { flex_direction: .Column, size: Size.from_lengths(100.0, 100.0) },
+        [container],
+    )?
+    let seen_neg_avail = false
+    tree.compute_layout_with_measure(
+        root,
+        Size { width: .Definite(100.0), height: .Definite(100.0) },
+    ) { inputs, _nid, mut _ctx, style, calc_pool =>
+        compute_leaf_layout(inputs, style, { h, b => calc_pool.eval(h, b) }) { known, avail =>
+            if avail.width is .Definite(w) && w < 0.0 {
+                seen_neg_avail = true
+            }
+            let max_w: f32 = match (known.width, avail.width) {
+                (.Some(kw), _) => kw
+                (.None, .Definite(w)) => f32_min(160.0, w)
+                _ => 160.0
+            }
+            Size { width: known.width ?? max_w, height: known.height ?? 16.0 }
+        }
+    }?
+
+    assert !seen_neg_avail
+    assert tree.layout(input)?.size.width == 30.0
+}
+
+test "regression: round_layout_clears_stale_hoisted_children_after_reparent_and_hide" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    tree.enable_rounding()
+    let abs = tree.new_leaf(Style {
+        position: .Absolute
+        inset: Rect {
+            left: LengthPercentageAuto.length(10.6)
+            top: LengthPercentageAuto.length(10.6)
+            right: LengthPercentageAuto.auto()
+            bottom: LengthPercentageAuto.auto()
+        }
+        size: Size.from_lengths(10.0, 10.0)
+    })
+    let static_mid = tree.new_with_children(
+        Style {
+            position: .Static
+            margin: Rect {
+                left: LengthPercentageAuto.length(20.3)
+                top: LengthPercentageAuto.length(20.3)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(100.0, 100.0)
+        },
+        [abs],
+    )?
+    let root = tree.new_with_children(
+        Style { size: Size.from_lengths(200.0, 200.0) },
+        [static_mid],
+    )?
+
+    // Pass 1: abs is hoisted to root (cum_x = 0.0 -> round(10.6) = 11).
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.hoisted_child_count(root) == 1
+    assert tree.layout(abs)?.location.x == 11.0
+
+    // Pass 2: static_mid becomes position: Relative so it claims abs.
+    // root receives zero surfaced candidates and MUST clear its hoisted_children list;
+    // otherwise round_layout visits abs a second time at root's origin (x=11) instead of
+    // static_mid's cumulative origin (20.3 + 10.6 = 30.9 -> round(30.9) - round(20.3) = 11,
+    // check height/width or offset: 20.4 + 10.4 = 30.8 -> 31 - 20 = 11 vs 10!).
+    tree.set_style(
+        static_mid,
+        Style {
+            position: .Relative
+            margin: Rect {
+                left: LengthPercentageAuto.length(20.4)
+                top: LengthPercentageAuto.length(20.4)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(100.0, 100.0)
+        },
+    )?
+    tree.set_style(
+        abs,
+        Style {
+            position: .Absolute
+            inset: Rect {
+                left: LengthPercentageAuto.length(10.4)
+                top: LengthPercentageAuto.length(10.4)
+                right: LengthPercentageAuto.auto()
+                bottom: LengthPercentageAuto.auto()
+            }
+            size: Size.from_lengths(10.0, 10.0)
+        },
+    )?
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.hoisted_child_count(root) == 0
+    assert tree.hoisted_child_count(static_mid) == 1
+    // At static_mid (cum=20.4, round=20): abs at 20.4+10.4=30.8 -> round=31 -> rel=11.0 (NOT 10.0!).
+    assert tree.layout(abs)?.location.x == 11.0
+
+    // Pass 3: add a second fixed child on root and recompute twice (no duplicates),
+    // then hide static_mid and ensure hoisted_children on static_mid is cleared.
+    let fixed = tree.new_leaf(Style { position: .Fixed, size: Size.from_lengths(10.0, 10.0) })
+    tree.add_child(root, fixed)?
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.hoisted_child_count(root) == 1
+    tree.mark_dirty(root)?
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.hoisted_child_count(root) == 1
+
+    tree.set_style(
+        static_mid,
+        Style { display: .None, position: .Relative, size: Size.from_lengths(100.0, 100.0) },
+    )?
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert tree.hoisted_child_count(static_mid) == 0
+}

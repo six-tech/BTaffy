@@ -529,10 +529,10 @@ pub fn compute_leaf_layout(
     }
 
     let avail_w = available_space.width.maybe_set(node_size.width).map_definite_value { sz =>
-        f32_maybe_clamp(sz, node_min_size.width, node_max_size.width) - content_box_inset.horizontal_axis_sum()
+        f32_max(f32_maybe_clamp(sz, node_min_size.width, node_max_size.width) - content_box_inset.horizontal_axis_sum(), 0.0)
     }
     let avail_h = available_space.height.maybe_set(node_size.height).map_definite_value { sz =>
-        f32_maybe_clamp(sz, node_min_size.height, node_max_size.height) - content_box_inset.vertical_axis_sum()
+        f32_max(f32_maybe_clamp(sz, node_min_size.height, node_max_size.height) - content_box_inset.vertical_axis_sum(), 0.0)
     }
     let measure_known = match run_mode {
         .ComputeSize => known_dimensions
@@ -551,12 +551,12 @@ pub fn compute_leaf_layout(
     let start_padding = if is_rtl { padding.right } else { padding.left }
     let end_padding = if is_rtl { padding.left } else { padding.right }
     let client_width = f32_max(0.0, size.width - border.horizontal_axis_sum() - scrollbar_gutter.x)
-    let content_end = start_padding + measured_size.width + (if is_scroll_container { end_padding } else { 0.0 })
+    let content_end = start_padding + f32_max(measured_size.width, 0.0) + (if is_scroll_container { end_padding } else { 0.0 })
     let rect = Rect {
         left: if is_rtl { f32_min(client_width - content_end, 0.0) } else { 0.0 }
-        right: if is_rtl { client_width } else { content_end }
+        right: if is_rtl { client_width } else { f32_max(content_end, 0.0) }
         top: 0.0
-        bottom: padding.top + measured_size.height + (if is_scroll_container { padding.bottom } else { 0.0 })
+        bottom: f32_max(padding.top + f32_max(measured_size.height, 0.0) + (if is_scroll_container { padding.bottom } else { 0.0 }), 0.0)
     }
     let scrollable_overflow_rect = finalize_scrollable_overflow(
         rect,
@@ -605,6 +605,7 @@ pub fn compute_hidden_layout<Ctx: std.Storable>(
     measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
 ) -> LayoutOutput {
     tree.cache_clear(node)
+    tree.clear_hoisted_children(node)
     tree.set_unrounded_layout(node, Layout.with_order(0))
 
     let count = tree.child_count(node)
