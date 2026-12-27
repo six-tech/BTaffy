@@ -49,6 +49,8 @@ pub struct TaffyTree<Ctx: std.Storable> {
     pub calc_pool: CalcPool
     /// Whether `compute_layout` runs `round_layout` and `layout()` returns rounded layouts.
     pub use_rounding: bool
+    /// Whether nested flex containers use CSS shrink-to-fit main-size handling (off by default).
+    pub css_shrink_to_fit_flex: bool
     /// Number of times a non-empty node cache was evicted due to a `CacheMode` change.
     pub cache_mode_change_evictions: u64
 }
@@ -69,6 +71,7 @@ pub fn TaffyTree.with_capacity<Ctx: std.Storable>(capacity: u64) -> TaffyTree<Ct
         node_count: 0
         calc_pool: CalcPool.new()
         use_rounding: true
+        css_shrink_to_fit_flex: false
         cache_mode_change_evictions: 0
     }
 }
@@ -86,6 +89,14 @@ pub fn TaffyTree.enable_rounding<Ctx: std.Storable>(mut tree: TaffyTree<Ctx>) {
 /// Disable pixel rounding of layout values.
 pub fn TaffyTree.disable_rounding<Ctx: std.Storable>(mut tree: TaffyTree<Ctx>) {
     tree.use_rounding = false
+}
+
+/// Enable or disable CSS shrink-to-fit main-size handling for nested flex containers.
+pub fn TaffyTree.set_css_shrink_to_fit_flex<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    enabled: bool,
+) {
+    tree.css_shrink_to_fit_flex = enabled
 }
 
 /// Internal helper: validate a `NodeId` and return its slot index.
@@ -712,6 +723,79 @@ pub fn TaffyTree.get_cache_mode_change_evictions<Ctx: std.Storable>(tree: TaffyT
 // Layout Dispatch API
 // ---------------------------------------------------------------------------
 
+/// Compute a nested flex container's layout with opt-in CSS shrink-to-fit main-size handling
+/// and column content-width re-layout (matches `LayoutTree::compute_flex_layout`).
+priv fn compute_flex_layout_css_shrink_to_fit<Ctx: std.Storable>(
+    mut tree: TaffyTree<Ctx>,
+    node_id: NodeId,
+    inputs_in: LayoutInput,
+    measure: (LayoutInput, NodeId, mut Option<Ctx>, Style, CalcPool) -> LayoutOutput,
+) -> LayoutOutput {
+    let inputs = inputs_in
+    let vertical = tree.get_style(node_id).flex_direction.is_column()
+    let known = if vertical { inputs.known_dimensions.height } else { inputs.known_dimensions.width }
+    let available = if vertical { inputs.available_space.height } else { inputs.available_space.width }
+
+    if known.is_none() && (available is .Definite(space)) && (tree.get_style(node_id).flex_wrap is .NoWrap) {
+        let has_grow = false
+        let child_count = tree.child_count(node_id)
+        for ci in 0..child_count {
+            let child = tree.get_child_id(node_id, ci)
+            if tree.get_style(child).flex_grow > 0.0 {
+                has_grow = true
+                break
+            }
+        }
+        if has_grow {
+            let measuring = LayoutInput {
+                run_mode: .ComputeSize
+                axis: if vertical { .Vertical } else { .Horizontal }
+                ..inputs
+            }
+            let bases_size = compute_flexbox_layout(mut tree, node_id, measuring, measure).size
+            let bases = if vertical { bases_size.height } else { bases_size.width }
+            let content_space = inputs.available_space
+            if vertical {
+                content_space.height = .MaxContent
+            } else {
+                content_space.width = .MaxContent
+            }
+            let content_size = compute_flexbox_layout(
+                mut tree,
+                node_id,
+                LayoutInput { available_space: content_space, ..measuring },
+                measure,
+            ).size
+            let content = if vertical { content_size.height } else { content_size.width }
+            let chosen = f32_max(bases, f32_min(content, space))
+            if vertical {
+                inputs.known_dimensions.height = .Some(chosen)
+                inputs.known_dimensions_are_definite.height = true
+            } else {
+                inputs.known_dimensions.width = .Some(chosen)
+                inputs.known_dimensions_are_definite.width = true
+            }
+        }
+    }
+
+    if vertical
+        && !(inputs.axis is .Horizontal)
+        && inputs.known_dimensions.width.is_none()
+        && (inputs.available_space.width is .Definite(space))
+    {
+        let width = tree.compute_child_layout(
+            node_id,
+            LayoutInput { run_mode: .ComputeSize, axis: .Horizontal, ..inputs },
+            measure,
+        ).size.width
+        if width > space {
+            inputs.known_dimensions.width = .Some(width)
+        }
+    }
+
+    compute_flexbox_layout(mut tree, node_id, inputs, measure)
+}
+
 /// Unified child layout dispatch used by `compute_child_layout` and `compute_block_child_layout`.
 pub fn TaffyTree.compute_block_child_layout<Ctx: std.Storable>(
     mut tree: TaffyTree<Ctx>,
@@ -737,7 +821,11 @@ pub fn TaffyTree.compute_block_child_layout<Ctx: std.Storable>(
                 let no_ctx: Option<BlockContext> = .None
                 compute_block_layout(mut t, nid, inp, mut no_ctx, measure)
             }
-            (.Flex, true) => compute_flexbox_layout(mut t, nid, inp, measure)
+            (.Flex, true) => if t.css_shrink_to_fit_flex {
+                compute_flex_layout_css_shrink_to_fit(mut t, nid, inp, measure)
+            } else {
+                compute_flexbox_layout(mut t, nid, inp, measure)
+            }
             (.Grid, true) => compute_grid_layout(mut t, nid, inp, measure)
             (.GridLanes, true) => compute_grid_lanes_layout(mut t, nid, inp, measure)
             (_, false) => {

@@ -267,3 +267,50 @@ test "regression: round_layout_clears_stale_hoisted_children_after_reparent_and_
     tree.compute_layout(root, Size.max_content_avail())?
     assert tree.hoisted_child_count(static_mid) == 0
 }
+
+test "regression: css_shrink_to_fit_flex_hook_sizes_nested_grow_row_with_zero_min_size" {
+    let modes: [bool; 2] = [false, true]
+    for mi in 0u64..modes.len() {
+        let enabled = modes[mi]
+        let tree: TaffyTree<()> = TaffyTree.new()
+        tree.set_css_shrink_to_fit_flex(enabled)
+        tree.disable_rounding()
+        let input = tree.new_leaf(Style {
+            flex_grow: 1.0
+            flex_shrink: 1.0
+            flex_basis: Dimension.length(0.0)
+            min_size: Size {
+                width: LengthPercentageAuto.length(0.0)
+                height: LengthPercentageAuto.length(0.0)
+            }
+        })
+        let row = tree.new_with_children(
+            Style { flex_direction: .Row, flex_wrap: .NoWrap },
+            [input],
+        )?
+        let col = tree.new_with_children(
+            Style { flex_direction: .Column, align_items: ALIGN_ITEMS_FLEX_START },
+            [row],
+        )?
+        let root = tree.new_with_children(
+            Style { flex_direction: .Column, size: Size.from_lengths(320.0, 200.0) },
+            [col],
+        )?
+        tree.compute_layout_with_measure(
+            root,
+            Size { width: .Definite(320.0), height: .Definite(200.0) },
+        ) { inputs, _nid, mut _ctx, style, calc_pool =>
+            compute_leaf_layout(inputs, style, { h, b => calc_pool.eval(h, b) }) { known, avail =>
+                let max_w: f32 = match (known.width, avail.width) {
+                    (.Some(kw), _) => kw
+                    (.None, .Definite(w)) => f32_min(160.0, w)
+                    _ => 160.0
+                }
+                Size { width: known.width ?? max_w, height: known.height ?? 16.0 }
+            }
+        }?
+        let expected: f32 = if enabled { 160.0 } else { 0.0 }
+        assert tree.layout(row)?.size.width == expected
+        assert tree.layout(input)?.size.width == expected
+    }
+}
