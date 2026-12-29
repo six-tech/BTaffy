@@ -1,0 +1,114 @@
+/// Vertical-slice regression tests for `TaffyTree` layout-dirty short-circuits:
+/// - `TaffyTree.set_children` identity short-circuit (preserves layout cache when identical
+///   and already parented to same node; reparents & dirties on parent mismatch, reorder, or resize)
+/// - `TaffyTree.set_style` equality short-circuit (preserves layout cache when identical;
+///   dirties node and ancestors when changed)
+namespace btaffy
+
+priv fn slice_fixed_style(w: f32, h: f32) -> Style {
+    Style {
+        size: Size {
+            width: Dimension.length(w)
+            height: Dimension.length(h)
+        }
+        ..Style.default()
+    }
+}
+
+test "slice_set_children_identity_shortcircuit_preserves_cache_and_dirties_on_diff" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let c1 = tree.new_leaf(slice_fixed_style(40.0, 20.0))
+    let c2 = tree.new_leaf(slice_fixed_style(60.0, 20.0))
+    let parent = tree.new_with_children(slice_fixed_style(200.0, 100.0), [c1, c2])?
+
+    tree.compute_layout(parent, Size.max_content_avail())?
+    assert !tree.dirty(parent)?
+    assert !tree.dirty(c1)?
+    assert !tree.dirty(c2)?
+
+    // Setting the exact same children already parented to `parent` must NOT dirty layout.
+    tree.set_children(parent, [c1, c2])?
+    assert !tree.dirty(parent)?
+    assert !tree.dirty(c1)?
+    assert !tree.dirty(c2)?
+
+    // Reordering children MUST dirty `parent` and update child positions on recompute.
+    tree.set_children(parent, [c2, c1])?
+    assert tree.dirty(parent)?
+    tree.compute_layout(parent, Size.max_content_avail())?
+    assert !tree.dirty(parent)?
+    let l_c2 = tree.layout(c2)?
+    let l_c1 = tree.layout(c1)?
+    assert l_c2.location.x == 0.0
+    assert l_c1.location.x == 60.0
+
+    // Changing length MUST detach removed child and dirty `parent`.
+    tree.set_children(parent, [c2])?
+    assert tree.dirty(parent)?
+    assert tree.parent(c1).is_none()
+    assert tree.parent(c2) == .Some(parent)
+}
+
+test "slice_set_children_reparents_from_other_parent_and_dirties_both" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let c1 = tree.new_leaf(slice_fixed_style(30.0, 20.0))
+    let c2 = tree.new_leaf(slice_fixed_style(50.0, 20.0))
+    let p1 = tree.new_with_children(slice_fixed_style(120.0, 60.0), [c1])?
+    let p2 = tree.new_with_children(slice_fixed_style(120.0, 60.0), [c2])?
+    let root = tree.new_with_children(slice_fixed_style(300.0, 120.0), [p1, p2])?
+
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert !tree.dirty(root)?
+    assert !tree.dirty(p1)?
+    assert !tree.dirty(p2)?
+
+    // Moving `c2` from `p2` into `p1` via `set_children` must reparent and dirty `p1`, `p2`, `root`.
+    tree.set_children(p1, [c1, c2])?
+    assert tree.dirty(p1)?
+    assert tree.dirty(p2)?
+    assert tree.dirty(root)?
+    assert tree.parent(c2) == .Some(p1)
+    assert tree.children(p2)?.is_empty()
+
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert !tree.dirty(root)?
+    assert !tree.dirty(p1)?
+    assert !tree.dirty(p2)?
+
+    // Reparenting `c1` from `p1` into `p2` with same length (1) must NOT short-circuit.
+    tree.set_children(p2, [c1])?
+    assert tree.dirty(p2)?
+    assert tree.dirty(p1)?
+    assert tree.dirty(root)?
+    assert tree.parent(c1) == .Some(p2)
+    assert tree.children(p1)?.len() == 1
+    assert tree.children(p1)?[0] == c2
+}
+
+test "slice_set_style_equality_shortcircuit_preserves_cache_and_dirties_on_change" {
+    let tree: TaffyTree<()> = TaffyTree.new()
+    let child_style = slice_fixed_style(80.0, 40.0)
+    let child = tree.new_leaf(child_style.clone())
+    let root = tree.new_with_children(slice_fixed_style(200.0, 100.0), [child])?
+
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert !tree.dirty(child)?
+    assert !tree.dirty(root)?
+    assert tree.layout(child)?.size.width == 80.0
+
+    // Setting an equal `Style` must short-circuit without dirtying `child` or `root`.
+    tree.set_style(child, child_style.clone())?
+    assert !tree.dirty(child)?
+    assert !tree.dirty(root)?
+
+    // Setting a changed `Style` MUST dirty both `child` and `root` and recompute size.
+    let updated = slice_fixed_style(145.0, 40.0)
+    tree.set_style(child, move updated)?
+    assert tree.dirty(child)?
+    assert tree.dirty(root)?
+
+    tree.compute_layout(root, Size.max_content_avail())?
+    assert !tree.dirty(child)?
+    assert !tree.dirty(root)?
+    assert tree.layout(child)?.size.width == 145.0
+}

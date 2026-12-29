@@ -331,6 +331,7 @@ pub fn TaffyTree.insert_child_at_index<Ctx: std.Storable>(
 }
 
 /// Directly sets the `children` of `parent`, detaching old children and reparenting new ones.
+/// Short-circuits without dirtying the tree when `children` is identical to the existing list.
 pub fn TaffyTree.set_children<Ctx: std.Storable>(
     mut tree: TaffyTree<Ctx>,
     parent: NodeId,
@@ -343,8 +344,24 @@ pub fn TaffyTree.set_children<Ctx: std.Storable>(
         }
     }
 
-    // Detach current children
     let old_count = tree.slots[pidx].children.len()
+    if old_count == children.len() {
+        let same = for i in 0..old_count {
+            let child = children[i]
+            if tree.slots[pidx].children[i] != child {
+                break false
+            }
+            let cidx = child.slot_index().to_u64()
+            if tree.slots[cidx].parent != .Some(parent) {
+                break false
+            }
+        } else {
+            true
+        }
+        if same { return }
+    }
+
+    // Detach current children
     for i in 0..old_count {
         let old_child = tree.slots[pidx].children[i]
         if check_node(tree, old_child) is .Some(ocidx) {
@@ -549,13 +566,14 @@ pub fn TaffyTree.is_out_of_flow<Ctx: std.Storable>(tree: TaffyTree<Ctx>, node: N
     s.position.is_out_of_flow() && !(s.display is .None)
 }
 
-/// Sets the `Style` of `node` and marks it (and its ancestors) dirty.
+/// Sets the `Style` of `node` and marks it (and its ancestors) dirty when changed.
 pub fn TaffyTree.set_style<Ctx: std.Storable>(
     mut tree: TaffyTree<Ctx>,
     node: NodeId,
     move style: Style,
 ) fails { TaffyError } {
     let .Some(idx) = check_node(tree, node) else { fail .InvalidInputNode(node) }
+    if tree.slots[idx].data.style == style { return }
     tree.slots[idx].data.style = move style
     tree.mark_dirty(node)?
 }
