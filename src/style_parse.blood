@@ -1557,7 +1557,7 @@ pub fn parse_grid_template_areas(s: str) -> GridTemplateAreas fails { CssParseEr
             let c2: u16 = (col + 2).to_u16()
             match area_index.get_view(cell) {
                 .Some(idx_v) => {
-                    let ai: u64 = idx_v.to_owned()
+                    let ai: u64 = idx_v
                     if r1 < row_starts[ai] { row_starts[ai] = r1 }
                     if r2 > row_ends[ai] { row_ends[ai] = r2 }
                     if c1 < col_starts[ai] { col_starts[ai] = c1 }
