@@ -99,7 +99,7 @@ pub struct ScrollableOverflow {
 pub const SCROLLABLE_OVERFLOW_ZERO: ScrollableOverflow = ScrollableOverflow { raw: RECT_ZERO }
 
 impl std.Eq for ScrollableOverflow {
-    pub fn eq(a: ScrollableOverflow, b: ScrollableOverflow) -> bool {
+    fn eq(a: ScrollableOverflow, b: ScrollableOverflow) -> bool {
         a.raw.left.to_bits() == b.raw.left.to_bits()
             && a.raw.right.to_bits() == b.raw.right.to_bits()
             && a.raw.top.to_bits() == b.raw.top.to_bits()
