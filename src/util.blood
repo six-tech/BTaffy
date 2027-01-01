@@ -299,39 +299,15 @@ pub fn AvailableSpace.maybe_sub(a: AvailableSpace, rhs: Option<f32>) -> Availabl
 }
 
 // ---------------------------------------------------------------------------
-// MaybeMath — Size<Option<f32>>, Size<f32>, Size<AvailableSpace>
+// MaybeMath — Active Size helpers
 // ---------------------------------------------------------------------------
-
-pub fn size_opt_maybe_min(a: Size<Option<f32>>, b: Size<Option<f32>>) -> Size<Option<f32>> {
-    Size { width: maybe_min(a.width, b.width), height: maybe_min(a.height, b.height) }
-}
-
-pub fn size_opt_maybe_max(a: Size<Option<f32>>, b: Size<Option<f32>>) -> Size<Option<f32>> {
-    Size { width: maybe_max(a.width, b.width), height: maybe_max(a.height, b.height) }
-}
 
 pub fn size_opt_maybe_clamp(a: Size<Option<f32>>, lo: Size<Option<f32>>, hi: Size<Option<f32>>) -> Size<Option<f32>> {
     Size { width: maybe_clamp(a.width, lo.width, hi.width), height: maybe_clamp(a.height, lo.height, hi.height) }
 }
 
-pub fn size_opt_maybe_add(a: Size<Option<f32>>, b: Size<Option<f32>>) -> Size<Option<f32>> {
-    Size { width: maybe_add(a.width, b.width), height: maybe_add(a.height, b.height) }
-}
-
-pub fn size_opt_maybe_sub(a: Size<Option<f32>>, b: Size<Option<f32>>) -> Size<Option<f32>> {
-    Size { width: maybe_sub(a.width, b.width), height: maybe_sub(a.height, b.height) }
-}
-
-pub fn size_opt_maybe_min_f32(a: Size<Option<f32>>, b: Size<f32>) -> Size<Option<f32>> {
-    Size { width: opt_maybe_min_f32(a.width, b.width), height: opt_maybe_min_f32(a.height, b.height) }
-}
-
 pub fn size_opt_maybe_max_f32(a: Size<Option<f32>>, b: Size<f32>) -> Size<Option<f32>> {
     Size { width: opt_maybe_max_f32(a.width, b.width), height: opt_maybe_max_f32(a.height, b.height) }
-}
-
-pub fn size_opt_maybe_clamp_f32(a: Size<Option<f32>>, lo: Size<f32>, hi: Size<f32>) -> Size<Option<f32>> {
-    Size { width: opt_maybe_clamp_f32(a.width, lo.width, hi.width), height: opt_maybe_clamp_f32(a.height, lo.height, hi.height) }
 }
 
 pub fn size_opt_maybe_add_f32(a: Size<Option<f32>>, b: Size<f32>) -> Size<Option<f32>> {
@@ -342,60 +318,16 @@ pub fn size_opt_maybe_sub_f32(a: Size<Option<f32>>, b: Size<f32>) -> Size<Option
     Size { width: opt_maybe_sub_f32(a.width, b.width), height: opt_maybe_sub_f32(a.height, b.height) }
 }
 
-pub fn size_f32_maybe_min(a: Size<f32>, b: Size<Option<f32>>) -> Size<f32> {
-    Size { width: f32_maybe_min(a.width, b.width), height: f32_maybe_min(a.height, b.height) }
-}
-
-pub fn size_f32_maybe_max(a: Size<f32>, b: Size<Option<f32>>) -> Size<f32> {
-    Size { width: f32_maybe_max(a.width, b.width), height: f32_maybe_max(a.height, b.height) }
-}
-
 pub fn size_f32_maybe_clamp(a: Size<f32>, lo: Size<Option<f32>>, hi: Size<Option<f32>>) -> Size<f32> {
     Size { width: f32_maybe_clamp(a.width, lo.width, hi.width), height: f32_maybe_clamp(a.height, lo.height, hi.height) }
-}
-
-pub fn size_f32_maybe_add(a: Size<f32>, b: Size<Option<f32>>) -> Size<f32> {
-    Size { width: f32_maybe_add(a.width, b.width), height: f32_maybe_add(a.height, b.height) }
-}
-
-pub fn size_f32_maybe_sub(a: Size<f32>, b: Size<Option<f32>>) -> Size<f32> {
-    Size { width: f32_maybe_sub(a.width, b.width), height: f32_maybe_sub(a.height, b.height) }
-}
-
-pub fn size_avail_maybe_min(a: Size<AvailableSpace>, b: Size<Option<f32>>) -> Size<AvailableSpace> {
-    Size { width: a.width.maybe_min(b.width), height: a.height.maybe_min(b.height) }
-}
-
-pub fn size_avail_maybe_max(a: Size<AvailableSpace>, b: Size<Option<f32>>) -> Size<AvailableSpace> {
-    Size { width: a.width.maybe_max(b.width), height: a.height.maybe_max(b.height) }
 }
 
 pub fn size_avail_maybe_clamp(a: Size<AvailableSpace>, lo: Size<Option<f32>>, hi: Size<Option<f32>>) -> Size<AvailableSpace> {
     Size { width: a.width.maybe_clamp(lo.width, hi.width), height: a.height.maybe_clamp(lo.height, hi.height) }
 }
 
-pub fn size_avail_maybe_add(a: Size<AvailableSpace>, b: Size<Option<f32>>) -> Size<AvailableSpace> {
-    Size { width: a.width.maybe_add(b.width), height: a.height.maybe_add(b.height) }
-}
-
-pub fn size_avail_maybe_sub(a: Size<AvailableSpace>, b: Size<Option<f32>>) -> Size<AvailableSpace> {
-    Size { width: a.width.maybe_sub(b.width), height: a.height.maybe_sub(b.height) }
-}
-
-pub fn size_avail_maybe_min_f32(a: Size<AvailableSpace>, b: Size<f32>) -> Size<AvailableSpace> {
-    Size { width: a.width.maybe_min_f32(b.width), height: a.height.maybe_min_f32(b.height) }
-}
-
 pub fn size_avail_maybe_max_f32(a: Size<AvailableSpace>, b: Size<f32>) -> Size<AvailableSpace> {
     Size { width: a.width.maybe_max_f32(b.width), height: a.height.maybe_max_f32(b.height) }
-}
-
-pub fn size_avail_maybe_clamp_f32(a: Size<AvailableSpace>, lo: Size<f32>, hi: Size<f32>) -> Size<AvailableSpace> {
-    Size { width: a.width.maybe_clamp_f32(lo.width, hi.width), height: a.height.maybe_clamp_f32(lo.height, hi.height) }
-}
-
-pub fn size_avail_maybe_add_f32(a: Size<AvailableSpace>, b: Size<f32>) -> Size<AvailableSpace> {
-    Size { width: a.width.maybe_add_f32(b.width), height: a.height.maybe_add_f32(b.height) }
 }
 
 pub fn size_avail_maybe_sub_f32(a: Size<AvailableSpace>, b: Size<f32>) -> Size<AvailableSpace> {

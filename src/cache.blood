@@ -153,6 +153,16 @@ pub fn LayoutCache.new() -> LayoutCache {
 
 /// Check whether the cache holds a matching entry without mutating LRU state or cloning the output.
 pub fn LayoutCache.has_entry(cache: LayoutCache, input: LayoutInput) -> bool {
+    cache.has_entry_relaxed(input, false)
+}
+
+/// Check whether the cache holds a matching entry, optionally allowing monotonic
+/// `MaxContent -> Definite(w)` relaxation for leaf nodes whose unwrapped width fits within `w`.
+pub fn LayoutCache.has_entry_relaxed(
+    cache: LayoutCache,
+    input: LayoutInput,
+    allow_max_content_relax: bool,
+) -> bool {
     if cache.mode != CacheMode.from_input(input) {
         return false
     }
@@ -174,6 +184,29 @@ pub fn LayoutCache.has_entry(cache: LayoutCache, input: LayoutInput) -> bool {
                     }
                 }
             }
+            if allow_max_content_relax && input.known_dimensions.width.is_none() {
+                if input.available_space.width is .Definite(avail_w)
+                    && std.f32.is_finite(avail_w)
+                    && avail_w >= 0.0
+                {
+                    let y_mask: u64 = 0xFFFF_FFFFu64
+                    let key_y = key.kd_available_space & y_mask
+                    let x_inf = CACHE_INFINITY_BITS.to_u64()
+                    for index in 0..LAYOUT_CACHE_SIZE {
+                        if cache.measure_entries[index] is .Some(entry) {
+                            if (entry.key.kd_available_space >> 32) == x_inf
+                                && (entry.key.kd_available_space & y_mask) == key_y
+                                && entry.key.known_dimensions_are_definite == key.known_dimensions_are_definite
+                                && entry.key.x_axis_parent_size() == key.x_axis_parent_size()
+                                && entry.key.size_is_valid_for(key)
+                                && entry.content.width <= avail_w
+                            {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
             false
         }
         .PerformHiddenLayout => false
@@ -182,6 +215,16 @@ pub fn LayoutCache.has_entry(cache: LayoutCache, input: LayoutInput) -> bool {
 
 /// Try to retrieve a cached result from the cache.
 pub fn LayoutCache.get(mut cache: LayoutCache, input: LayoutInput) -> Option<LayoutOutput> {
+    cache.get_relaxed(input, false)
+}
+
+/// Try to retrieve a cached result, optionally allowing monotonic `MaxContent -> Definite(w)`
+/// relaxation for leaf nodes whose unwrapped width already fits within `w`.
+pub fn LayoutCache.get_relaxed(
+    mut cache: LayoutCache,
+    input: LayoutInput,
+    allow_max_content_relax: bool,
+) -> Option<LayoutOutput> {
     if cache.mode != CacheMode.from_input(input) {
         return .None
     }
@@ -201,6 +244,30 @@ pub fn LayoutCache.get(mut cache: LayoutCache, input: LayoutInput) -> Option<Lay
                     {
                         cache.recently_used_entries |= 1u16 << index.to_u16()
                         return .Some(LayoutOutput.from_outer_size(entry.content))
+                    }
+                }
+            }
+            if allow_max_content_relax && input.known_dimensions.width.is_none() {
+                if input.available_space.width is .Definite(avail_w)
+                    && std.f32.is_finite(avail_w)
+                    && avail_w >= 0.0
+                {
+                    let y_mask: u64 = 0xFFFF_FFFFu64
+                    let key_y = key.kd_available_space & y_mask
+                    let x_inf = CACHE_INFINITY_BITS.to_u64()
+                    for index in 0..LAYOUT_CACHE_SIZE {
+                        if cache.measure_entries[index] is .Some(entry) {
+                            if (entry.key.kd_available_space >> 32) == x_inf
+                                && (entry.key.kd_available_space & y_mask) == key_y
+                                && entry.key.known_dimensions_are_definite == key.known_dimensions_are_definite
+                                && entry.key.x_axis_parent_size() == key.x_axis_parent_size()
+                                && entry.key.size_is_valid_for(key)
+                                && entry.content.width <= avail_w
+                            {
+                                cache.recently_used_entries |= 1u16 << index.to_u16()
+                                return .Some(LayoutOutput.from_outer_size(entry.content))
+                            }
+                        }
                     }
                 }
             }

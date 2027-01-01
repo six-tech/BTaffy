@@ -497,6 +497,17 @@ test "tree: style, set_style, mark_dirty, dirty, layout, top-left location" {
     assert !taffy.dirty(child1)?
     assert taffy.dirty(parent)?
 
+    // `mark_dirty` on a node whose own cache is ALREADY empty (e.g. inside a `display: none`
+    // subtree) must still clear cached ancestor layouts so toggling visible never leaves 0x0 frames.
+    let hidden_child = taffy.new_leaf(Style { size: Size.from_lengths(40.0, 20.0) })
+    let hidden_box = taffy.new_with_children(Style { display: .None }, [hidden_child])?
+    let outer = taffy.new_with_children(Style.default(), [hidden_box])?
+    taffy.compute_layout(outer, Size.max_content_avail())?
+    assert !taffy.dirty(outer)?
+    assert taffy.dirty(hidden_child)?
+    taffy.mark_dirty(hidden_child)?
+    assert taffy.dirty(outer)?
+
     // Location is top-left (padding left=10, top=30)
     let inner = taffy.new_leaf(Style { size: Size.from_percent(1.0, 1.0) })
     let root = taffy.new_with_children(
@@ -909,4 +920,38 @@ test "common: alignment, baseline, scrollable overflow, and print_tree_to_str" {
     assert printed.starts_with("TREE\n")
     assert printed.contains("FLEX ROW")
     assert printed.contains("LEAF")
+}
+
+test "cache: monotonic MaxContent to Definite relaxation hits when unwrapped width fits" {
+    let cache = LayoutCache.new()
+    let max_in = LayoutInput {
+        run_mode: .ComputeSize
+        sizing_mode: .ContentSize
+        axis: .Both
+        known_dimensions: Size { width: .None, height: .None }
+        parent_size: Size { width: .Some(300.0), height: .None }
+        available_space: Size { width: .MaxContent, height: .MaxContent }
+        vertical_margins_are_collapsible: Line { start: false, end: false }
+        known_dimensions_are_definite: Size { width: false, height: false }
+    }
+    let out = LayoutOutput.from_outer_size(Size { width: 84.0, height: 18.0 })
+    let _ = cache.store(max_in, move out)
+
+    let wide_def = LayoutInput {
+        available_space: Size { width: .Definite(120.0), height: .MaxContent }
+        ..max_in
+    }
+    // Strict lookup misses; relaxed leaf lookup hits because 84.0 <= 120.0.
+    assert !cache.has_entry(wide_def)
+    assert cache.has_entry_relaxed(wide_def, true)
+    let hit = cache.get_relaxed(wide_def, true)
+    assert hit == .Some(LayoutOutput.from_outer_size(Size { width: 84.0, height: 18.0 }))
+
+    // Tighter Definite width (< 84.0) MUST miss so wrapping/truncation re-measures.
+    let narrow_def = LayoutInput {
+        available_space: Size { width: .Definite(60.0), height: .MaxContent }
+        ..max_in
+    }
+    assert !cache.has_entry_relaxed(narrow_def, true)
+    assert cache.get_relaxed(narrow_def, true).is_none()
 }
